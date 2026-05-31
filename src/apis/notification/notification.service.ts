@@ -57,6 +57,19 @@ export class NotificationService {
     }
   }
 
+  async countUnread(userId: string | number): Promise<number> {
+    try {
+      return await this.prisma.notification.count({
+        where: {
+          user_id: Number(userId),
+          is_read: false,
+        },
+      });
+    } catch {
+      return 0;
+    }
+  }
+
   async findAllByUserId(userId: string) {
     try {
       const notifications = await this.prisma.notification.findMany({
@@ -279,7 +292,9 @@ export class NotificationService {
       if (error instanceof NotFoundException) {
         throw error;
       }
-      throw new Error(`Error al marcar notificación como leída: ${error.message}`);
+      throw new Error(
+        `Error al marcar notificación como leída: ${error.message}`,
+      );
     }
   }
 
@@ -305,7 +320,9 @@ export class NotificationService {
         },
       };
     } catch (error) {
-      throw new Error(`Error al marcar todas las notificaciones como leídas: ${error.message}`);
+      throw new Error(
+        `Error al marcar todas las notificaciones como leídas: ${error.message}`,
+      );
     }
   }
 

@@ -40,23 +40,23 @@ export class PriceUtils {
    */
   static getCurrencySymbol(currency: string): string {
     const symbols: { [key: string]: string } = {
-      'MXN': '$',
-      'USD': '$',
-      'EUR': '€',
-      'GBP': '£',
-      'CAD': 'C$',
-      'AUD': 'A$',
-      'JPY': '¥',
-      'CNY': '¥',
-      'BRL': 'R$',
-      'ARS': '$',
-      'CLP': '$',
-      'COP': '$',
-      'PEN': 'S/',
-      'UYU': '$U',
-      'VEF': 'Bs',
-      'BTC': '₿',
-      'ETH': 'Ξ'
+      MXN: '$',
+      USD: '$',
+      EUR: '€',
+      GBP: '£',
+      CAD: 'C$',
+      AUD: 'A$',
+      JPY: '¥',
+      CNY: '¥',
+      BRL: 'R$',
+      ARS: '$',
+      CLP: '$',
+      COP: '$',
+      PEN: 'S/',
+      UYU: '$U',
+      VEF: 'Bs',
+      BTC: '₿',
+      ETH: 'Ξ',
     };
     return symbols[currency.toUpperCase()] || '$';
   }
@@ -68,10 +68,24 @@ export class PriceUtils {
    */
   static isValidCurrency(currency: string): boolean {
     const validCurrencies = [
-      'MXN', 'USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'CNY',
-      'BRL', 'ARS', 'CLP', 'COP', 'PEN', 'UYU', 'VEF', 'BTC', 'ETH'
+      'MXN',
+      'USD',
+      'EUR',
+      'GBP',
+      'CAD',
+      'AUD',
+      'JPY',
+      'CNY',
+      'BRL',
+      'ARS',
+      'CLP',
+      'COP',
+      'PEN',
+      'UYU',
+      'VEF',
+      'BTC',
+      'ETH',
     ];
     return validCurrencies.includes(currency.toUpperCase());
   }
-
 }

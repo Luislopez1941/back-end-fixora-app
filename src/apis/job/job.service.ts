@@ -1,5 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { GoogleMapsService } from '../google-maps/google-maps.service';
 import { CreateJobDto } from './dto/create-job.dto';
 import { UpdateJobDto } from './dto/update-job.dto';
 import { SearchJobsDto } from './dto/search-jobs.dto';
@@ -9,24 +10,58 @@ import { Prisma } from '@prisma/client';
 
 @Injectable()
 export class JobService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly googleMapsService: GoogleMapsService,
+  ) {}
+
+  private async resolveJobLocation(createJobDto: CreateJobDto) {
+    const lat = createJobDto.location_lat;
+    const lng = createJobDto.location_lng;
+    if (lat == null || lng == null || Number.isNaN(lat) || Number.isNaN(lng)) {
+      throw new BadRequestException(
+        'Debes indicar la ubicación del trabajo en el mapa',
+      );
+    }
+
+    let address =
+      createJobDto.location_address?.trim() ||
+      createJobDto.location?.trim() ||
+      null;
+    if (!address) {
+      try {
+        address = await this.googleMapsService.reverseGeocode(lat, lng);
+      } catch {
+        address = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+      }
+    }
+
+    return {
+      location: address,
+      location_address: address,
+      location_lat: lat,
+      location_lng: lng,
+    };
+  }
 
   async create(createJobDto: CreateJobDto) {
     try {
       console.log('🔍 DEBUG: Creando job con datos:', createJobDto);
-      
+
       // Verificar que el usuario existe
-      const user = await this.prisma.user.findUnique({ 
-        where: { id: createJobDto.id_user } 
+      const user = await this.prisma.user.findUnique({
+        where: { id: createJobDto.id_user },
       });
-      
+
       if (!user) {
         return {
           status: 'error',
           message: 'El usuario no existe',
-          data: null
+          data: null,
         };
       }
+
+      const locationFields = await this.resolveJobLocation(createJobDto);
 
       // Crear el trabajo
       const job = await this.prisma.job.create({
@@ -36,7 +71,7 @@ export class JobService {
           description: createJobDto.description,
           category: createJobDto.category,
           budget: createJobDto.budget,
-          location: createJobDto.location,
+          location: locationFields.location,
           urgency: createJobDto.urgency || 'normal',
           status: createJobDto.status || 'open',
           professions: createJobDto.professions,
@@ -47,14 +82,14 @@ export class JobService {
           requirements: createJobDto.requirements || Prisma.JsonNull,
           timeline: createJobDto.timeline || null,
           workType: createJobDto.workType || null,
-          
+
           // Google Maps Location Data
-          location_address: createJobDto.location_address || null,
-          location_lat: createJobDto.location_lat || null,
-          location_lng: createJobDto.location_lng || null,
+          location_address: locationFields.location_address,
+          location_lat: locationFields.location_lat,
+          location_lng: locationFields.location_lng,
           location_place_id: createJobDto.location_place_id || null,
           location_bounds: createJobDto.location_bounds || Prisma.JsonNull,
-          
+
           // Structured Location Data
           location_street: createJobDto.location_street || null,
           location_colony: createJobDto.location_colony || null,
@@ -71,10 +106,10 @@ export class JobService {
               first_surname: true,
               profilePhoto: true,
               rating: true,
-              reviewsCount: true
-            }
-          }
-        }
+              reviewsCount: true,
+            },
+          },
+        },
       });
 
       console.log('✅ Job creado exitosamente:', job.id);
@@ -82,15 +117,14 @@ export class JobService {
       return {
         status: 'success',
         message: 'Trabajo creado exitosamente',
-        data: job
+        data: job,
       };
-
     } catch (error) {
       console.error('❌ Error creando job:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -106,27 +140,26 @@ export class JobService {
               first_surname: true,
               profilePhoto: true,
               rating: true,
-              reviewsCount: true
-            }
-          }
+              reviewsCount: true,
+            },
+          },
         },
         orderBy: {
-          created_at: 'desc'
-        }
+          created_at: 'desc',
+        },
       });
 
       return {
         status: 'success',
         message: 'Trabajos obtenidos exitosamente',
-        data: jobs
+        data: jobs,
       };
-
     } catch (error) {
       console.error('❌ Error obteniendo jobs:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -143,26 +176,29 @@ export class JobService {
           location_city: true,
           location_state: true,
           professions: true,
-          created_at: true
+          created_at: true,
         },
         orderBy: {
-          created_at: 'desc'
-        }
+          created_at: 'desc',
+        },
       });
 
-      console.log('🔍 DEBUG - Todos los trabajos:', JSON.stringify(jobs, null, 2));
+      console.log(
+        '🔍 DEBUG - Todos los trabajos:',
+        JSON.stringify(jobs, null, 2),
+      );
 
       return {
         status: 'success',
         message: 'Datos de debug obtenidos',
-        data: jobs
+        data: jobs,
       };
     } catch (error) {
       console.error('❌ Error en debug:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -172,7 +208,7 @@ export class JobService {
       if (!id || isNaN(id)) {
         throw new Error('ID inválido');
       }
-      
+
       const job = await this.prisma.job.findUnique({
         where: { id },
         include: {
@@ -185,17 +221,17 @@ export class JobService {
               rating: true,
               reviewsCount: true,
               description: true,
-              phone: true
-            }
-          }
-        }
+              phone: true,
+            },
+          },
+        },
       });
 
       if (!job) {
         return {
           status: 'error',
           message: 'Trabajo no encontrado',
-          data: null
+          data: null,
         };
       }
 
@@ -203,22 +239,21 @@ export class JobService {
       await this.prisma.job.update({
         where: { id },
         data: {
-          viewsCount: job.viewsCount + 1
-        }
+          viewsCount: job.viewsCount + 1,
+        },
       });
 
       return {
         status: 'success',
         message: 'Trabajo obtenido exitosamente',
-        data: job
+        data: job,
       };
-
     } catch (error) {
       console.error('❌ Error obteniendo job:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -226,14 +261,14 @@ export class JobService {
   async update(id: number, updateJobDto: UpdateJobDto) {
     try {
       const job = await this.prisma.job.findUnique({
-        where: { id }
+        where: { id },
       });
 
       if (!job) {
         return {
           status: 'error',
           message: 'Trabajo no encontrado',
-          data: null
+          data: null,
         };
       }
 
@@ -241,7 +276,7 @@ export class JobService {
         where: { id },
         data: {
           ...updateJobDto,
-          updated_at: new Date()
+          updated_at: new Date(),
         },
         include: {
           user: {
@@ -251,24 +286,23 @@ export class JobService {
               first_surname: true,
               profilePhoto: true,
               rating: true,
-              reviewsCount: true
-            }
-          }
-        }
+              reviewsCount: true,
+            },
+          },
+        },
       });
 
       return {
         status: 'success',
         message: 'Trabajo actualizado exitosamente',
-        data: updatedJob
+        data: updatedJob,
       };
-
     } catch (error) {
       console.error('❌ Error actualizando job:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -276,33 +310,32 @@ export class JobService {
   async remove(id: number) {
     try {
       const job = await this.prisma.job.findUnique({
-        where: { id }
+        where: { id },
       });
 
       if (!job) {
         return {
           status: 'error',
           message: 'Trabajo no encontrado',
-          data: null
+          data: null,
         };
       }
 
       await this.prisma.job.delete({
-        where: { id }
+        where: { id },
       });
 
       return {
         status: 'success',
         message: 'Trabajo eliminado exitosamente',
-        data: null
+        data: null,
       };
-
     } catch (error) {
       console.error('❌ Error eliminando job:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -319,27 +352,26 @@ export class JobService {
               first_surname: true,
               profilePhoto: true,
               rating: true,
-              reviewsCount: true
-            }
-          }
+              reviewsCount: true,
+            },
+          },
         },
         orderBy: {
-          created_at: 'desc'
-        }
+          created_at: 'desc',
+        },
       });
 
       return {
         status: 'success',
         message: 'Trabajos del usuario obtenidos exitosamente',
-        data: jobs
+        data: jobs,
       };
-
     } catch (error) {
       console.error('❌ Error obteniendo jobs del usuario:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -347,11 +379,11 @@ export class JobService {
   async findByCategory(category: string) {
     try {
       const jobs = await this.prisma.job.findMany({
-        where: { 
+        where: {
           category: {
             contains: category,
-            mode: 'insensitive'
-          }
+            mode: 'insensitive',
+          },
         },
         include: {
           user: {
@@ -361,27 +393,26 @@ export class JobService {
               first_surname: true,
               profilePhoto: true,
               rating: true,
-              reviewsCount: true
-            }
-          }
+              reviewsCount: true,
+            },
+          },
         },
         orderBy: {
-          created_at: 'desc'
-        }
+          created_at: 'desc',
+        },
       });
 
       return {
         status: 'success',
         message: 'Trabajos por categoría obtenidos exitosamente',
-        data: jobs
+        data: jobs,
       };
-
     } catch (error) {
       console.error('❌ Error obteniendo jobs por categoría:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -400,7 +431,7 @@ export class JobService {
         if (location.place_id) {
           where.location_place_id = location.place_id;
         }
-        
+
         // Búsqueda por descripción o main_text
         if (location.description || location.main_text) {
           const searchText = location.description || location.main_text;
@@ -408,41 +439,41 @@ export class JobService {
             {
               location_address: {
                 contains: searchText,
-                mode: 'insensitive'
-              }
+                mode: 'insensitive',
+              },
             },
             {
               location_city: {
                 contains: searchText,
-                mode: 'insensitive'
-              }
+                mode: 'insensitive',
+              },
             },
             {
               location_state: {
                 contains: searchText,
-                mode: 'insensitive'
-              }
-            }
+                mode: 'insensitive',
+              },
+            },
           ];
         }
-        
+
         // Búsqueda por campos específicos
         if (location.location_city) {
           where.location_city = {
             contains: location.location_city,
-            mode: 'insensitive'
+            mode: 'insensitive',
           };
         }
         if (location.location_state) {
           where.location_state = {
             contains: location.location_state,
-            mode: 'insensitive'
+            mode: 'insensitive',
           };
         }
         if (location.location_country) {
           where.location_country = {
             contains: location.location_country,
-            mode: 'insensitive'
+            mode: 'insensitive',
           };
         }
         if (location.location_postal_code) {
@@ -458,15 +489,15 @@ export class JobService {
             {
               location_lat: {
                 gte: location.location_lat - radius,
-                lte: location.location_lat + radius
-              }
+                lte: location.location_lat + radius,
+              },
             },
             {
               location_lng: {
                 gte: location.location_lng - radius,
-                lte: location.location_lng + radius
-              }
-            }
+                lte: location.location_lng + radius,
+              },
+            },
           ];
         }
       }
@@ -474,29 +505,33 @@ export class JobService {
       // Filtro por profesiones
       if (professions && professions.length > 0) {
         // Buscar trabajos que contengan alguna de las profesiones especificadas
-        const professionNames = professions.map(prof => prof.name).filter(name => name);
-        const professionIds = professions.map(prof => prof.id).filter(id => id);
-        
+        const professionNames = professions
+          .map((prof) => prof.name)
+          .filter((name) => name);
+        const professionIds = professions
+          .map((prof) => prof.id)
+          .filter((id) => id);
+
         if (professionNames.length > 0 || professionIds.length > 0) {
           where.OR = [];
-          
+
           // Buscar por nombres de profesiones
-          professionNames.forEach(name => {
+          professionNames.forEach((name) => {
             where.OR.push({
               professions: {
                 path: ['$'],
-                string_contains: name
-              }
+                string_contains: name,
+              },
             });
           });
-          
+
           // Buscar por IDs de profesiones
-          professionIds.forEach(id => {
+          professionIds.forEach((id) => {
             where.OR.push({
               professions: {
                 path: ['$'],
-                string_contains: `"id":${id}`
-              }
+                string_contains: `"id":${id}`,
+              },
             });
           });
         }
@@ -512,15 +547,15 @@ export class JobService {
               first_surname: true,
               profilePhoto: true,
               rating: true,
-              reviewsCount: true
-            }
-          }
+              reviewsCount: true,
+            },
+          },
         },
         orderBy: {
-          created_at: 'desc'
+          created_at: 'desc',
         },
         skip,
-        take: limit
+        take: limit,
       });
 
       const total = await this.prisma.job.count({ where });
@@ -534,17 +569,16 @@ export class JobService {
             page,
             limit,
             total,
-            totalPages: Math.ceil(total / limit)
-          }
-        }
+            totalPages: Math.ceil(total / limit),
+          },
+        },
       };
-
     } catch (error) {
       console.error('❌ Error buscando trabajos por ubicación:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -560,29 +594,33 @@ export class JobService {
       // Filtro por profesiones
       if (professions && professions.length > 0) {
         // Buscar trabajos que contengan alguna de las profesiones especificadas
-        const professionNames = professions.map(prof => prof.name).filter(name => name);
-        const professionIds = professions.map(prof => prof.id).filter(id => id);
-        
+        const professionNames = professions
+          .map((prof) => prof.name)
+          .filter((name) => name);
+        const professionIds = professions
+          .map((prof) => prof.id)
+          .filter((id) => id);
+
         if (professionNames.length > 0 || professionIds.length > 0) {
           where.OR = [];
-          
+
           // Buscar por nombres de profesiones
-          professionNames.forEach(name => {
+          professionNames.forEach((name) => {
             where.OR.push({
               professions: {
                 path: ['$'],
-                string_contains: name
-              }
+                string_contains: name,
+              },
             });
           });
-          
+
           // Buscar por IDs de profesiones
-          professionIds.forEach(id => {
+          professionIds.forEach((id) => {
             where.OR.push({
               professions: {
                 path: ['$'],
-                string_contains: `"id":${id}`
-              }
+                string_contains: `"id":${id}`,
+              },
             });
           });
         }
@@ -598,15 +636,15 @@ export class JobService {
               first_surname: true,
               profilePhoto: true,
               rating: true,
-              reviewsCount: true
-            }
-          }
+              reviewsCount: true,
+            },
+          },
         },
         orderBy: {
-          created_at: 'desc'
+          created_at: 'desc',
         },
         skip,
-        take: limit
+        take: limit,
       });
 
       const total = await this.prisma.job.count({ where });
@@ -620,37 +658,39 @@ export class JobService {
             page,
             limit,
             total,
-            totalPages: Math.ceil(total / limit)
-          }
-        }
+            totalPages: Math.ceil(total / limit),
+          },
+        },
       };
-
     } catch (error) {
       console.error('❌ Error buscando trabajos por profesión:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
 
   async searchJobs(searchParams: SearchJobsDto) {
     try {
-      console.log('🔍 DEBUG - Parámetros recibidos:', JSON.stringify(searchParams, null, 2));
-      
-      const { 
-        searchTerm, 
-        category, 
-        urgency, 
-        status, 
-        workType, 
-        minPrice, 
+      console.log(
+        '🔍 DEBUG - Parámetros recibidos:',
+        JSON.stringify(searchParams, null, 2),
+      );
+
+      const {
+        searchTerm,
+        category,
+        urgency,
+        status,
+        workType,
+        minPrice,
         maxPrice,
         location,
         professions,
-        page = 1, 
-        limit = 10 
+        page = 1,
+        limit = 10,
       } = searchParams;
       const skip = (page - 1) * limit;
 
@@ -666,7 +706,7 @@ export class JobService {
         professions,
         page,
         limit,
-        skip
+        skip,
       });
 
       // Construir filtros dinámicos
@@ -678,21 +718,21 @@ export class JobService {
           {
             title: {
               contains: searchTerm,
-              mode: 'insensitive'
-            }
+              mode: 'insensitive',
+            },
           },
           {
             description: {
               contains: searchTerm,
-              mode: 'insensitive'
-            }
+              mode: 'insensitive',
+            },
           },
           {
             location: {
               contains: searchTerm,
-              mode: 'insensitive'
-            }
-          }
+              mode: 'insensitive',
+            },
+          },
         ];
       }
 
@@ -700,7 +740,7 @@ export class JobService {
       if (category) {
         where.category = {
           contains: category,
-          mode: 'insensitive'
+          mode: 'insensitive',
         };
       }
       if (urgency) {
@@ -726,128 +766,158 @@ export class JobService {
 
       // Filtro por ubicación - VERSIÓN MEJORADA CON GOOGLE MAPS
       if (location) {
-        console.log('🔍 DEBUG - Procesando ubicación:', JSON.stringify(location, null, 2));
-        
+        console.log(
+          '🔍 DEBUG - Procesando ubicación:',
+          JSON.stringify(location, null, 2),
+        );
+
         const locationConditions: any[] = [];
-        
+
         // Búsqueda por place_id (Google Places) - SOLO si existe en BD
         if (location.place_id) {
-          console.log('🔍 DEBUG - Agregando filtro por place_id:', location.place_id);
+          console.log(
+            '🔍 DEBUG - Agregando filtro por place_id:',
+            location.place_id,
+          );
           locationConditions.push({
-            location_place_id: location.place_id
+            location_place_id: location.place_id,
           });
         }
-        
+
         // Búsqueda inteligente por ubicación usando Google Maps data
         if (location.description || location.main_text) {
           const searchText = location.description || location.main_text;
           console.log('🔍 DEBUG - Agregando filtro por texto:', searchText);
-          
+
           // Extraer partes del texto para búsqueda más flexible
-          const textParts = searchText?.split(',').map(part => part.trim()) || [];
+          const textParts =
+            searchText?.split(',').map((part) => part.trim()) || [];
           console.log('🔍 DEBUG - Partes del texto:', textParts);
-          
+
           // Buscar en múltiples campos de ubicación para cada parte
-          textParts.forEach(part => {
-            if (part.length > 2) { // Solo partes significativas
-              console.log('🔍 DEBUG - Buscando parte en múltiples campos:', part);
-              
+          textParts.forEach((part) => {
+            if (part.length > 2) {
+              // Solo partes significativas
+              console.log(
+                '🔍 DEBUG - Buscando parte en múltiples campos:',
+                part,
+              );
+
               // Crear condiciones OR para esta parte en todos los campos de ubicación
               const partConditions: any[] = [];
-              
+
               // Buscar en el campo location básico
               partConditions.push({
                 location: {
                   contains: part,
-                  mode: 'insensitive'
-                }
+                  mode: 'insensitive',
+                },
               });
-              
+
               // Buscar en campos específicos de Google Maps
               partConditions.push({
                 location_city: {
                   contains: part,
-                  mode: 'insensitive'
-                }
+                  mode: 'insensitive',
+                },
               });
-              
+
               partConditions.push({
                 location_state: {
                   contains: part,
-                  mode: 'insensitive'
-                }
+                  mode: 'insensitive',
+                },
               });
-              
+
               partConditions.push({
                 location_country: {
                   contains: part,
-                  mode: 'insensitive'
-                }
+                  mode: 'insensitive',
+                },
               });
-              
+
               partConditions.push({
                 location_address: {
                   contains: part,
-                  mode: 'insensitive'
-                }
+                  mode: 'insensitive',
+                },
               });
-              
+
               // Agregar todas las condiciones para esta parte
               locationConditions.push({ OR: partConditions });
             }
           });
         }
 
-        console.log('🔍 DEBUG - Condiciones de ubicación:', JSON.stringify(locationConditions, null, 2));
+        console.log(
+          '🔍 DEBUG - Condiciones de ubicación:',
+          JSON.stringify(locationConditions, null, 2),
+        );
 
         if (locationConditions.length > 0) {
           where.OR = where.OR || [];
           where.OR.push({ OR: locationConditions });
-          console.log('🔍 DEBUG - WHERE después de ubicación:', JSON.stringify(where, null, 2));
+          console.log(
+            '🔍 DEBUG - WHERE después de ubicación:',
+            JSON.stringify(where, null, 2),
+          );
         }
       }
 
       // Filtro por profesiones - VERSIÓN SIMPLIFICADA
       if (professions && professions.length > 0) {
-        console.log('🔍 DEBUG - Procesando profesiones:', JSON.stringify(professions, null, 2));
-        
-        const professionNames = professions.map(prof => prof.name).filter(name => name);
-        const professionIds = professions.map(prof => prof.id).filter(id => id);
-        
+        console.log(
+          '🔍 DEBUG - Procesando profesiones:',
+          JSON.stringify(professions, null, 2),
+        );
+
+        const professionNames = professions
+          .map((prof) => prof.name)
+          .filter((name) => name);
+        const professionIds = professions
+          .map((prof) => prof.id)
+          .filter((id) => id);
+
         console.log('🔍 DEBUG - Nombres de profesiones:', professionNames);
         console.log('🔍 DEBUG - IDs de profesiones:', professionIds);
-        
+
         if (professionNames.length > 0 || professionIds.length > 0) {
           const professionFilters: any[] = [];
-          
+
           // Buscar por nombres de profesiones
-          professionNames.forEach(name => {
+          professionNames.forEach((name) => {
             console.log('🔍 DEBUG - Agregando filtro por nombre:', name);
             professionFilters.push({
               professions: {
                 path: ['$'],
-                string_contains: name
-              }
+                string_contains: name,
+              },
             });
           });
-          
+
           // Buscar por IDs de profesiones
-          professionIds.forEach(id => {
+          professionIds.forEach((id) => {
             console.log('🔍 DEBUG - Agregando filtro por ID:', id);
             professionFilters.push({
               professions: {
                 path: ['$'],
-                string_contains: `"id":${id}`
-              }
+                string_contains: `"id":${id}`,
+              },
             });
           });
 
-          console.log('🔍 DEBUG - Filtros de profesiones:', JSON.stringify(professionFilters, null, 2));
+          console.log(
+            '🔍 DEBUG - Filtros de profesiones:',
+            JSON.stringify(professionFilters, null, 2),
+          );
 
           if (professionFilters.length > 0) {
             where.OR = where.OR || [];
             where.OR.push({ OR: professionFilters });
-            console.log('🔍 DEBUG - WHERE después de profesiones:', JSON.stringify(where, null, 2));
+            console.log(
+              '🔍 DEBUG - WHERE después de profesiones:',
+              JSON.stringify(where, null, 2),
+            );
           }
         }
       }
@@ -865,19 +935,22 @@ export class JobService {
               first_surname: true,
               profilePhoto: true,
               rating: true,
-              reviewsCount: true
-            }
-          }
+              reviewsCount: true,
+            },
+          },
         },
         orderBy: {
-          created_at: 'desc'
+          created_at: 'desc',
         },
         skip,
-        take: limit
+        take: limit,
       });
 
       console.log('🔍 DEBUG - Trabajos encontrados:', jobs.length);
-      console.log('🔍 DEBUG - Primeros trabajos:', JSON.stringify(jobs.slice(0, 2), null, 2));
+      console.log(
+        '🔍 DEBUG - Primeros trabajos:',
+        JSON.stringify(jobs.slice(0, 2), null, 2),
+      );
 
       const total = await this.prisma.job.count({ where });
       console.log('🔍 DEBUG - Total de trabajos que coinciden:', total);
@@ -891,17 +964,16 @@ export class JobService {
             page,
             limit,
             total,
-            totalPages: Math.ceil(total / limit)
-          }
-        }
+            totalPages: Math.ceil(total / limit),
+          },
+        },
       };
-
     } catch (error) {
       console.error('❌ Error buscando trabajos:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }
@@ -915,24 +987,31 @@ export class JobService {
 
       // Verificar que el trabajo existe
       const existingJob = await this.prisma.job.findUnique({
-        where: { id }
+        where: { id },
       });
 
       if (!existingJob) {
         return {
           status: 'error',
           message: 'Trabajo no encontrado',
-          data: null
+          data: null,
         };
       }
 
       // Validar que el status es válido
-      const validStatuses = ['open', 'in_progress', 'completed', 'cancelled', 'accepted'];
+      const validStatuses = [
+        'open',
+        'in_progress',
+        'completed',
+        'cancelled',
+        'accepted',
+      ];
       if (!validStatuses.includes(status)) {
         return {
           status: 'error',
-          message: 'Estado inválido. Los estados válidos son: open, in_progress, completed, cancelled, accepted',
-          data: null
+          message:
+            'Estado inválido. Los estados válidos son: open, in_progress, completed, cancelled, accepted',
+          data: null,
         };
       }
 
@@ -941,29 +1020,30 @@ export class JobService {
         if (!receiver_id) {
           return {
             status: 'error',
-            message: 'El receiver_id es requerido cuando el status es "accepted"',
-            data: null
+            message:
+              'El receiver_id es requerido cuando el status es "accepted"',
+            data: null,
           };
         }
 
         // Verificar que el receiver_id existe
         const receiver = await this.prisma.user.findUnique({
-          where: { id: receiver_id }
+          where: { id: receiver_id },
         });
 
         if (!receiver) {
           return {
             status: 'error',
             message: 'El usuario receiver_id no existe',
-            data: null
+            data: null,
           };
         }
       }
 
       // Preparar datos para actualizar
-      const updateData: any = { 
+      const updateData: any = {
         status: status as any,
-        updated_at: new Date()
+        updated_at: new Date(),
       };
 
       // Si el status es "accepted" y se proporciona receiver_id, vincularlo
@@ -984,31 +1064,35 @@ export class JobService {
               first_surname: true,
               profilePhoto: true,
               rating: true,
-              reviewsCount: true
-            }
-          }
-        }
+              reviewsCount: true,
+            },
+          },
+        },
       });
 
-      console.log(`✅ Status del trabajo ${id} actualizado exitosamente a: ${status}`);
+      console.log(
+        `✅ Status del trabajo ${id} actualizado exitosamente a: ${status}`,
+      );
       if (status === 'accepted' && receiver_id) {
-        console.log(`✅ Trabajo ${id} vinculado al receiver_id: ${receiver_id}`);
+        console.log(
+          `✅ Trabajo ${id} vinculado al receiver_id: ${receiver_id}`,
+        );
       }
 
       return {
         status: 'success',
-        message: status === 'accepted' && receiver_id 
-          ? 'Estado del trabajo actualizado exitosamente y vinculado al usuario receptor'
-          : 'Estado del trabajo actualizado exitosamente',
-        data: updatedJob
+        message:
+          status === 'accepted' && receiver_id
+            ? 'Estado del trabajo actualizado exitosamente y vinculado al usuario receptor'
+            : 'Estado del trabajo actualizado exitosamente',
+        data: updatedJob,
       };
-
     } catch (error) {
       console.error('❌ Error actualizando status del trabajo:', error);
       return {
         status: 'error',
         message: 'Error interno del servidor',
-        data: null
+        data: null,
       };
     }
   }

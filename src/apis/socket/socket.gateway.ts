@@ -11,7 +11,9 @@ import { Server, Socket } from 'socket.io';
 import { SocketService } from './socket.service';
 import { SupabaseService } from './supabase.service';
 import { NotificationService } from '../notification/notification.service';
+import { PrismaService } from '../../prisma/prisma.service';
 import { Logger } from '@nestjs/common';
+import { MessageStatus } from '@prisma/client';
 
 @WebSocketGateway({
   cors: {
@@ -34,6 +36,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
     private socketService: SocketService,
     private supabaseService: SupabaseService,
     private notificationService: NotificationService,
+    private prisma: PrismaService,
   ) {}
 
   @SubscribeMessage('get-chats-user')
@@ -45,17 +48,22 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       console.log('Socket ID:', client.id);
       console.log('Data recibida:', JSON.stringify(data, null, 2));
       console.log('Timestamp:', new Date().toISOString());
-      
+
       const user = this.socketService.getUser(client.id);
-      console.log('Usuario autenticado:', user ? { userId: user.userId, email: user.email } : 'No autenticado');
-      
+      console.log(
+        'Usuario autenticado:',
+        user ? { userId: user.userId, email: user.email } : 'No autenticado',
+      );
+
       if (!user) {
         console.log('❌ Usuario no autenticado');
-        this.logger.warn(`Unauthenticated user attempted to get chats: ${client.id}`);
-        client.emit('get-chats-user-error', { 
-          success: false, 
+        this.logger.warn(
+          `Unauthenticated user attempted to get chats: ${client.id}`,
+        );
+        client.emit('get-chats-user-error', {
+          success: false,
           message: 'Usuario no autenticado',
-          code: 'UNAUTHENTICATED'
+          code: 'UNAUTHENTICATED',
         });
         console.log('========================================\n');
         return;
@@ -63,10 +71,10 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       if (!data || !data.userId) {
         console.log('❌ userId no proporcionado');
-        client.emit('get-chats-user-error', { 
-          success: false, 
+        client.emit('get-chats-user-error', {
+          success: false,
           message: 'ID de usuario requerido',
-          code: 'MISSING_USER_ID'
+          code: 'MISSING_USER_ID',
         });
         console.log('========================================\n');
         return;
@@ -75,7 +83,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       console.log('Buscando chats para usuario:', data.userId);
       const chats = await this.socketService.getUserChatSummaries(data.userId);
       console.log('Chats encontrados:', chats.length);
-      
+
       // Verificar previous_message antes de enviar
       chats.forEach((chat, index) => {
         if (chat.previous_message) {
@@ -83,116 +91,143 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
           console.log(`Chat ${index + 1} (ID: ${chat.id}) - previous_message:`);
           console.log(`  - Tiene unread_count:`, hasUnreadCount);
           if (hasUnreadCount) {
-            console.log(`  - unread_count value:`, chat.previous_message.unread_count);
+            console.log(
+              `  - unread_count value:`,
+              chat.previous_message.unread_count,
+            );
           } else {
             console.error(`  ❌ ERROR: NO tiene unread_count!`);
-            console.error(`  previous_message completo:`, JSON.stringify(chat.previous_message, null, 2));
+            console.error(
+              `  previous_message completo:`,
+              JSON.stringify(chat.previous_message, null, 2),
+            );
           }
         }
       });
-      
+
       // FORZAR unread_count en previous_message antes de enviar
       chats.forEach((chat) => {
         if (chat.previous_message) {
           const unreadCount = chat.unread_count || 0;
-          
+
           // Usar Object.defineProperty para asegurar que se incluya en la serialización
-          if (!('unread_count' in chat.previous_message) || chat.previous_message.unread_count === undefined) {
-            console.log(`⚠️ GATEWAY: Forzando unread_count en chat ${chat.id} = ${unreadCount}`);
-            
+          if (
+            !('unread_count' in chat.previous_message) ||
+            chat.previous_message.unread_count === undefined
+          ) {
+            console.log(
+              `⚠️ GATEWAY: Forzando unread_count en chat ${chat.id} = ${unreadCount}`,
+            );
+
             // Definir la propiedad de forma explícita
             Object.defineProperty(chat.previous_message, 'unread_count', {
               value: unreadCount,
               writable: true,
               enumerable: true,
-              configurable: true
+              configurable: true,
             });
-            
+
             // También asignar directamente
             chat.previous_message.unread_count = unreadCount;
           } else {
             // Asegurar que el valor no sea undefined
-            if (chat.previous_message.unread_count === undefined || chat.previous_message.unread_count === null) {
+            if (
+              chat.previous_message.unread_count === undefined ||
+              chat.previous_message.unread_count === null
+            ) {
               chat.previous_message.unread_count = unreadCount;
             }
           }
         }
       });
-      
-      console.log('Primeros 3 chats (completo):', JSON.stringify(chats.slice(0, 3), null, 2));
-      
+
+      console.log(
+        'Primeros 3 chats (completo):',
+        JSON.stringify(chats.slice(0, 3), null, 2),
+      );
+
       const result = {
         success: true,
         chats: chats,
       };
-      
+
       // Verificar el resultado antes de enviar y FORZAR unread_count en TODOS los chats
       console.log('📤 Verificando resultado antes de enviar...');
       result.chats.forEach((chat: any, index: number) => {
         if (chat.previous_message) {
           const unreadCount = chat.unread_count || 0;
-          
+
           // SIEMPRE asegurar que tiene unread_count
-          if (!('unread_count' in chat.previous_message) || 
-              chat.previous_message.unread_count === undefined || 
-              chat.previous_message.unread_count === null) {
-            console.log(`⚠️ GATEWAY: Forzando unread_count en chat ${chat.id} (índice ${index}) = ${unreadCount}`);
-            
+          if (
+            !('unread_count' in chat.previous_message) ||
+            chat.previous_message.unread_count === undefined ||
+            chat.previous_message.unread_count === null
+          ) {
+            console.log(
+              `⚠️ GATEWAY: Forzando unread_count en chat ${chat.id} (índice ${index}) = ${unreadCount}`,
+            );
+
             // Usar Object.defineProperty para asegurar que se incluya
             Object.defineProperty(chat.previous_message, 'unread_count', {
               value: unreadCount,
               writable: true,
               enumerable: true,
-              configurable: true
+              configurable: true,
             });
-            
+
             // También asignar directamente
             chat.previous_message.unread_count = unreadCount;
           }
-          
+
           if (index === 0) {
             // Log detallado solo para el primer chat
             console.log('Primer chat - previous_message:', {
               id: chat.previous_message.id,
               has_unread_count: 'unread_count' in chat.previous_message,
               unread_count: chat.previous_message.unread_count,
-              all_keys: Object.keys(chat.previous_message)
+              all_keys: Object.keys(chat.previous_message),
             });
           }
         }
       });
-      
+
       // Verificar serialización JSON final
       const testJson = JSON.stringify(result.chats[0] || {});
       const testParsed = JSON.parse(testJson);
       if (testParsed.previous_message) {
-        console.log('🔍 GATEWAY: Verificación JSON final - previous_message tiene unread_count:', 'unread_count' in testParsed.previous_message);
+        console.log(
+          '🔍 GATEWAY: Verificación JSON final - previous_message tiene unread_count:',
+          'unread_count' in testParsed.previous_message,
+        );
         if ('unread_count' in testParsed.previous_message) {
-          console.log('  ✅ unread_count en JSON:', testParsed.previous_message.unread_count);
+          console.log(
+            '  ✅ unread_count en JSON:',
+            testParsed.previous_message.unread_count,
+          );
         } else {
           console.error('  ❌ unread_count NO está en JSON serializado!');
         }
       }
-      
+
       console.log('Enviando respuesta con', chats.length, 'chats');
       client.emit('get-chats-user', result);
       this.logger.log(`Chats retrieved successfully for user ${data.userId}`);
-      
+
       // Emitir solo los conteos (mensajes y notificaciones no leídas)
       // La lista completa de notificaciones se obtiene por API cuando se necesita
       await this.emitUnreadCount(parseInt(data.userId), client.id);
-      
+
       console.log('✅ Respuesta enviada exitosamente');
       console.log('========================================\n');
     } catch (error) {
       console.error('❌ Error en get-chats-user:', error);
       console.error('Stack trace:', error.stack);
       this.logger.error('Error getting chats user:', error);
-      client.emit('get-chats-user-error', { 
-        success: false, 
+      client.emit('get-chats-user-error', {
+        success: false,
         message: 'Error al obtener chats',
         code: 'FETCH_ERROR',
-        error: error.message
+        error: error.message,
       });
       console.log('========================================\n');
     }
@@ -202,19 +237,20 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   private async emitUnreadCount(userId: number, socketId?: string) {
     try {
       // Calcular mensajes no leídos
-      const totalUnreadMessages = await this.socketService.calculateTotalUnreadCount(userId);
-      
-      // Calcular notificaciones no leídas
-      const notificationsData = await this.notificationService.findAllByUserId(userId.toString());
-      const totalUnreadNotifications = notificationsData.data?.unreadCount || 0;
-      
+      const totalUnreadMessages =
+        await this.socketService.calculateTotalUnreadCount(userId);
+
+      // Calcular notificaciones no leídas (query ligera)
+      const totalUnreadNotifications =
+        await this.notificationService.countUnread(userId);
+
       const payload = {
-        unreadMessagesCount: totalUnreadMessages,      // Mensajes de chat no leídos
+        unreadMessagesCount: totalUnreadMessages, // Mensajes de chat no leídos
         unreadNotificationsCount: totalUnreadNotifications, // Notificaciones no leídas
         userId: userId,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       };
-      
+
       // Si se proporciona socketId, emitir solo a ese socket
       if (socketId) {
         this.server.to(socketId).emit('unread-count', payload);
@@ -222,10 +258,10 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
         // Emitir a la sala del usuario (todos sus sockets)
         this.server.to(`user_${userId}`).emit('unread-count', payload);
       }
-      
+
       console.log(`📊 Conteos para usuario ${userId}:`, {
         mensajes: totalUnreadMessages,
-        notificaciones: totalUnreadNotifications
+        notificaciones: totalUnreadNotifications,
       });
     } catch (error) {
       console.error('Error emitting unread count:', error);
@@ -237,11 +273,11 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async handleGetUnreadCount(client: Socket, data: { userId?: string }) {
     try {
       const user = this.socketService.getUser(client.id);
-      
+
       if (!user) {
-        client.emit('unread-count-error', { 
-          success: false, 
-          message: 'Usuario no autenticado' 
+        client.emit('unread-count-error', {
+          success: false,
+          message: 'Usuario no autenticado',
         });
         return;
       }
@@ -250,20 +286,22 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       await this.emitUnreadCount(userId, client.id);
     } catch (error) {
       console.error('Error in handleGetUnreadCount:', error);
-      client.emit('unread-count-error', { 
-        success: false, 
-        message: 'Error al obtener mensajes no leídos' 
+      client.emit('unread-count-error', {
+        success: false,
+        message: 'Error al obtener mensajes no leídos',
       });
     }
   }
 
   async handleConnection(client: Socket) {
     this.logger.log(`New connection attempt: ${client.id}`);
-    
+
     try {
       // Verificar autenticación
-      const token = client.handshake.auth?.token || client.handshake.headers?.authorization?.replace('Bearer ', '');
-      
+      const token =
+        client.handshake.auth?.token ||
+        client.handshake.headers?.authorization?.replace('Bearer ', '');
+
       if (!token) {
         this.logger.warn(`No token provided for client: ${client.id}`);
         client.emit('error', { message: 'Authentication token required' });
@@ -275,34 +313,51 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       let user: any = null;
       try {
         const jwt = require('jsonwebtoken');
-        const decoded = jwt.verify(token, process.env.JWT_SECRET || 'proservicios');
-        
+        const decoded = jwt.verify(
+          token,
+          process.env.JWT_SECRET || 'tu-secreto-super-secreto',
+        );
+
         user = {
           id: decoded.sub,
           email: decoded.email,
           user_metadata: {
-            type_user: decoded.type_user
-          }
+            type_user: decoded.type_user,
+          },
         };
-      } catch (jwtError) {
+      } catch (jwtError: any) {
+        const isExpired =
+          jwtError?.name === 'TokenExpiredError' ||
+          jwtError?.message === 'jwt expired';
+
+        if (isExpired) {
+          this.logger.warn(`Expired token for client: ${client.id}`);
+          client.emit('connection-error', {
+            message: 'Sesión expirada. Inicia sesión de nuevo.',
+            code: 'TOKEN_EXPIRED',
+          });
+          setTimeout(() => client.disconnect(), 500);
+          return;
+        }
+
         this.logger.error(`JWT verification failed:`, jwtError.message);
-        
-        // Intentar con Supabase como fallback
+
+        // Intentar con Supabase solo si no es expiración
         user = await this.supabaseService.verifyToken(token);
       }
-      
-          if (!user) {
-            this.logger.warn(`Invalid token for client: ${client.id}`);
-            client.emit('connection-error', { 
-              message: 'Token de autenticación inválido',
-              code: 'INVALID_TOKEN'
-            });
-            // Dar tiempo para que el cliente reciba el error antes de desconectar
-            setTimeout(() => {
-              client.disconnect();
-            }, 2000);
-            return;
-          }
+
+      if (!user) {
+        this.logger.warn(`Invalid token for client: ${client.id}`);
+        client.emit('connection-error', {
+          message: 'Token de autenticación inválido',
+          code: 'INVALID_TOKEN',
+        });
+        // Dar tiempo para que el cliente reciba el error antes de desconectar
+        setTimeout(() => {
+          client.disconnect();
+        }, 2000);
+        return;
+      }
 
       // Agregar usuario a la lista de conectados
       this.socketService.addUser(user.id, client.id, {
@@ -313,63 +368,61 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       // Suscribirse a canales de Supabase para este usuario
       await this.socketService.subscribeToUserChannel(client.id, user.id);
 
-          // Unir al usuario a su sala personal
-          client.join(`user_${user.id}`);
+      // Unir al usuario a su sala personal
+      client.join(`user_${user.id}`);
 
-          this.logger.log(`User ${user.email} (ID: ${user.id}) connected with socket ${client.id}`);
+      this.logger.log(
+        `User ${user.email} (ID: ${user.id}) connected with socket ${client.id}`,
+      );
 
-          // Log de usuarios conectados
-          this.getConnectedUsers();
-
-          // Emitir total de mensajes no leídos al conectar
-          await this.emitUnreadCount(user.id, client.id);
-
-          // Notificar al cliente que se conectó exitosamente
-          client.emit('connected', {
-            message: 'Conectado exitosamente',
-            user: {
-              id: user.id,
-              email: user.email,
-            },
-            socketId: client.id,
-            timestamp: new Date().toISOString()
-          });
-
-          // Enviar ping inicial para mantener conexión activa
-          setTimeout(() => {
-            client.emit('ping', { 
-              message: 'Manteniendo conexión activa',
-              timestamp: new Date().toISOString()
-            });
-          }, 5000);
-
-      // Obtener usuarios que tienen chats con este usuario
-      const userIdsWithChats = await this.socketService.getUserIdsWithChats(user.id.toString());
-      
-      // Notificar a usuarios que tienen chats con este usuario que está online
-      for (const relatedUserId of userIdsWithChats) {
-        await this.sendToUser(relatedUserId.toString(), 'user-online', {
-          user_id: user.id,
-          is_online: true,
-          timestamp: new Date().toISOString()
-        });
-      }
-
-      // Emitir user-status-changed a todos los usuarios conectados
-      if (this.server) {
-        this.server.emit('user-status-changed', {
-          user_id: user.id,
-          is_online: true,
-          timestamp: new Date().toISOString()
-        });
-      }
-
-      // Notificar a otros usuarios sobre la conexión (opcional)
-      client.broadcast.emit('user_connected', {
-        userId: user.id,
+      // Confirmar conexión de inmediato (no bloquear handshake)
+      client.emit('connected', {
+        message: 'Conectado exitosamente',
+        user: {
+          id: user.id,
+          email: user.email,
+        },
         socketId: client.id,
+        timestamp: new Date().toISOString(),
       });
 
+      const userId = user.id;
+
+      // Trabajo pesado en background para no retrasar la conexión
+      void (async () => {
+        try {
+          const updatedCount =
+            await this.socketService.updatePendingMessagesToDelivered(userId);
+
+          const userIdsWithChats =
+            await this.socketService.getUserIdsWithChats(userId.toString());
+
+          if (updatedCount > 0) {
+            for (const relatedUserId of userIdsWithChats) {
+              const relatedUserChats =
+                await this.socketService.getUserChatSummaries(
+                  relatedUserId.toString(),
+                );
+              await this.sendToUser(relatedUserId.toString(), 'get-chats-user', {
+                success: true,
+                chats: relatedUserChats,
+              });
+            }
+          }
+
+          await this.emitUnreadCount(userId, client.id);
+
+          for (const relatedUserId of userIdsWithChats) {
+            await this.sendToUser(relatedUserId.toString(), 'user-online', {
+              user_id: userId,
+              is_online: true,
+              timestamp: new Date().toISOString(),
+            });
+          }
+        } catch (bgError) {
+          this.logger.error('Background connection setup error:', bgError);
+        }
+      })();
     } catch (error) {
       this.logger.error(`Connection error for client ${client.id}:`, error);
       client.emit('error', { message: 'Connection failed' });
@@ -384,17 +437,22 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       console.log('========================================');
       console.log('Socket ID:', client.id);
       console.log('Timestamp:', new Date().toISOString());
-      
+
       const user = this.socketService.getUser(client.id);
-      
+
       if (user) {
-        console.log('Usuario desconectado:', { userId: user.userId, email: user.email });
+        console.log('Usuario desconectado:', {
+          userId: user.userId,
+          email: user.email,
+        });
         this.logger.log(`User ${user.email} disconnected`);
-        
+
         // Obtener usuarios que tienen chats con este usuario antes de removerlo
-        const userIdsWithChats = await this.socketService.getUserIdsWithChats(user.userId.toString());
+        const userIdsWithChats = await this.socketService.getUserIdsWithChats(
+          user.userId.toString(),
+        );
         console.log('Usuarios con chats relacionados:', userIdsWithChats);
-        
+
         // Remover usuario de la lista de conectados
         this.socketService.removeUser(client.id);
         console.log('Usuario removido de la lista de conectados');
@@ -402,12 +460,19 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
         // Notificar a usuarios que tienen chats con este usuario que está offline
         console.log('Enviando notificaciones user-offline...');
         for (const relatedUserId of userIdsWithChats) {
-          const sent = await this.sendToUser(relatedUserId.toString(), 'user-offline', {
-            user_id: user.userId,
-            is_online: false,
-            timestamp: new Date().toISOString()
-          });
-          console.log(`Notificación enviada a usuario ${relatedUserId}:`, sent ? '✅' : '❌');
+          const sent = await this.sendToUser(
+            relatedUserId.toString(),
+            'user-offline',
+            {
+              user_id: user.userId,
+              is_online: false,
+              timestamp: new Date().toISOString(),
+            },
+          );
+          console.log(
+            `Notificación enviada a usuario ${relatedUserId}:`,
+            sent ? '✅' : '❌',
+          );
         }
 
         // Emitir user-status-changed a todos los usuarios conectados
@@ -415,7 +480,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
           this.server.emit('user-status-changed', {
             user_id: user.userId,
             is_online: false,
-            timestamp: new Date().toISOString()
+            timestamp: new Date().toISOString(),
           });
         }
 
@@ -424,7 +489,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
           userId: user.userId,
           socketId: client.id,
         });
-        
+
         console.log('✅ Proceso de desconexión completado');
         console.log('========================================\n');
       } else {
@@ -444,7 +509,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {
     try {
       const user = this.socketService.getUser(client.id);
-      
+
       if (!user) {
         client.emit('error', { message: 'User not authenticated' });
         return;
@@ -452,7 +517,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       client.join(data.room);
       client.emit('joined_room', { room: data.room });
-      
+
       this.logger.log(`User ${user.email} joined room: ${data.room}`);
     } catch (error) {
       this.logger.error('Error joining room:', error);
@@ -467,7 +532,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   ) {
     try {
       const user = this.socketService.getUser(client.id);
-      
+
       if (!user) {
         client.emit('error', { message: 'User not authenticated' });
         return;
@@ -475,7 +540,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       client.leave(data.room);
       client.emit('left_room', { room: data.room });
-      
+
       this.logger.log(`User ${user.email} left room: ${data.room}`);
     } catch (error) {
       this.logger.error('Error leaving room:', error);
@@ -486,7 +551,16 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('send-message')
   async handleSendMessage(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { room: string; message: string; type?: string; issuer_id: number; receiver_id: number; chat_id: number },
+    @MessageBody()
+    data: {
+      room: string;
+      message: string;
+      type?: string;
+      issuer_id: number;
+      receiver_id: number;
+      chat_id: number;
+      issuer_has_chat_open?: boolean;
+    },
   ) {
     try {
       console.log('========================================');
@@ -495,36 +569,49 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       console.log('Socket ID:', client.id);
       console.log('Timestamp:', new Date().toISOString());
       console.log('Data recibida:', JSON.stringify(data, null, 2));
-      
+
       const user = this.socketService.getUser(client.id);
-      console.log('Usuario autenticado:', user ? { userId: user.userId, email: user.email } : 'No autenticado');
-      
+      console.log(
+        'Usuario autenticado:',
+        user ? { userId: user.userId, email: user.email } : 'No autenticado',
+      );
+
       if (!user) {
         console.log('❌ Usuario no autenticado');
-        this.logger.warn(`Unauthenticated user attempted to send message: ${client.id}`);
-        client.emit('send-message-error', { 
-          success: false, 
-          message: 'Usuario no autenticado',
-          code: 'UNAUTHENTICATED'
+        this.logger.warn(
+          `Unauthenticated user attempted to send message: ${client.id}`,
+        );
+        client.emit('send-message-error', {
+          success: false,
+          message: 'Usuario no autenticado. Inicia sesión de nuevo.',
+          code: 'UNAUTHENTICATED',
+          _tempId: (data as any)._tempId,
         });
         console.log('========================================\n');
         return;
       }
 
       // Validar datos requeridos
-      if (!data.message || !data.issuer_id || !data.receiver_id || !data.chat_id) {
+      if (
+        !data.message ||
+        !data.issuer_id ||
+        !data.receiver_id ||
+        !data.chat_id
+      ) {
         console.log('❌ Datos incompletos');
         this.logger.warn(`Invalid message data from user ${user.email}:`, data);
-        client.emit('send-message-error', { 
-          success: false, 
+        client.emit('send-message-error', {
+          success: false,
           message: 'Datos de mensaje incompletos',
-          code: 'INVALID_DATA'
+          code: 'INVALID_DATA',
         });
         console.log('========================================\n');
         return;
       }
 
-      console.log(`📤 Procesando mensaje de ${user.email} al chat ${data.chat_id}`);
+      console.log(
+        `📤 Procesando mensaje de ${user.email} al chat ${data.chat_id}`,
+      );
       console.log('Campos del mensaje:');
       console.log('  - message:', data.message);
       console.log('  - issuer_id:', data.issuer_id);
@@ -534,125 +621,148 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       console.log('  - type:', data.type);
 
       const result = await this.socketService.sendNewMessage(data);
-      console.log('Resultado de sendNewMessage:', JSON.stringify(result, null, 2));
 
       if (result.status === 'success') {
-        console.log('✅ Mensaje guardado exitosamente en BD');
-        console.log('Mensaje creado:', JSON.stringify(result.data, null, 2));
-        
+        if (!result.data) {
+          client.emit('send-message-error', {
+            success: false,
+            message: 'No se pudo obtener el mensaje creado',
+            code: 'SEND_FAILED',
+          });
+          return;
+        }
+
+        const savedMessage = result.data;
+        const isReceiverOnline =
+          this.socketService.getUserByUserId(data.receiver_id.toString()) !== null;
+        const issuerHasChatOpen = data.issuer_has_chat_open === true;
+        const receiverHasChatOpen = this.socketService.isChatOpenForUser(
+          data.receiver_id,
+          data.chat_id,
+        );
+        const bothUsersInChat = issuerHasChatOpen && receiverHasChatOpen;
+
+        // Determinar estado inicial del mensaje
+        let initialStatus: MessageStatus = MessageStatus.sent;
+        if (bothUsersInChat) {
+          initialStatus = MessageStatus.read;
+        } else if (isReceiverOnline) {
+          initialStatus = MessageStatus.delivered;
+        }
+
+        // ─── PASO 1: EMITIR INMEDIATAMENTE A EMISOR Y RECEPTOR ────────────────
+        // Esto es lo que hace WhatsApp: el mensaje aparece al instante
+        savedMessage.message_status = initialStatus;
+
+        // Emitir al emisor inmediatamente (aparece en su pantalla)
+        client.emit('send-message', { newMessage: savedMessage });
+
+        // Emitir al receptor inmediatamente
         const messagePayload = {
-          ...result.data,
+          ...savedMessage,
           issuer_id: data.issuer_id,
           receiver_id: data.receiver_id,
           chat_id: data.chat_id,
-          room: data.room
+          message_status: initialStatus,
         };
-        
-        // Enviar mensaje en tiempo real SOLO al receptor
-        console.log('📨 Enviando mensaje en tiempo real al receptor...');
-        const sendResult = await this.sendRealtimeMessage({
-          ...messagePayload,
-          issuer_id: data.issuer_id,
-          receiver_id: data.receiver_id,
-          chat_id: data.chat_id
-        });
-        console.log('Resultado de sendRealtimeMessage:', sendResult);
-        
-        // Actualizar estado a "delivered" si el receptor está conectado
-        if (sendResult.receiverSent && result.data) {
-          console.log('✅ Receptor conectado, actualizando estado a "delivered"');
-          await this.socketService.updateMessageStatus(result.data.id, 'delivered');
-        } else {
-          console.log('⚠️ Receptor no conectado, estado permanece como "sent"');
-        }
-        
-        // Obtener chats actualizados para ambos usuarios
-        console.log('📋 Obteniendo chats actualizados...');
-        const issuerChats = await this.socketService.getUserChatSummaries(data.issuer_id.toString());
-        const receiverChats = await this.socketService.getUserChatSummaries(data.receiver_id.toString());
-        console.log(`Chats del emisor (${data.issuer_id}):`, issuerChats.length, 'chats');
-        console.log(`Chats del receptor (${data.receiver_id}):`, receiverChats.length, 'chats');
-        
-        // Emitir 'send-message' al emisor con newMessage
-        if (result.data) {
-          console.log('📤 Emitiendo send-message al emisor');
-          client.emit('send-message', {
-            newMessage: result.data
-          });
-        }
-        
-        // Emitir 'received-message' al receptor (ya se hace en sendRealtimeMessage)
-        // Pero también actualizar sus chats
-        console.log('📥 Actualizando chats del receptor...');
-        await this.sendToUser(data.receiver_id.toString(), 'get-chats-user', {
-          success: true,
-          chats: receiverChats
-        });
-        
-        // Actualizar chats del emisor
-        console.log('📥 Actualizando chats del emisor...');
-        client.emit('get-chats-user', {
-          success: true,
-          chats: issuerChats
-        });
-        
-        // Crear notificación para el usuario receptor
-        try {
-          console.log('🔔 Creando notificación para el usuario receptor...');
-          const notification = await this.notificationService.create({
-            user_id: data.receiver_id,
-            from_user_id: data.issuer_id,
-            type: 'message_received',
-            title: 'Nuevo mensaje recibido',
-            message: data.message.length > 100 ? data.message.substring(0, 100) + '...' : data.message,
-            is_read: false,
-            metadata: {
-              chat_id: data.chat_id,
-              message_id: result.data?.id,
-              issuer_id: data.issuer_id,
-              receiver_id: data.receiver_id
-            }
-          });
-          console.log('✅ Notificación creada:', notification.data?.id);
-        } catch (notificationError) {
-          console.error('⚠️ Error al crear notificación:', notificationError);
-          // No fallar el proceso si la notificación falla
-        }
+        this.sendRealtimeMessage(messagePayload);
 
-        // Actualizar conteos de mensajes y notificaciones para ambos usuarios
-        // Solo enviamos los conteos, NO la lista completa (eso se obtiene por API cuando se necesita)
-        await this.emitUnreadCount(data.receiver_id);
-        await this.emitUnreadCount(data.issuer_id, client.id);
-        
-        console.log('✅ Proceso de envío completado');
-        console.log('========================================\n');
+        // ─── PASO 2: TRABAJO PESADO EN BACKGROUND (no bloquea el emit) ────────
+        (async () => {
+          try {
+            // Actualizar estado en BD si no es 'sent'
+            if (initialStatus !== MessageStatus.sent) {
+              const isRead = initialStatus === MessageStatus.read;
+              const updatedMessage = await this.prisma.message.update({
+                where: { id: savedMessage.id },
+                data: {
+                  message_status: initialStatus,
+                  ...(isRead && { is_read: true, read_at: new Date() }),
+                },
+              });
+
+              // Notificar cambio de estado al emisor
+              await this.sendToUser(
+                data.issuer_id.toString(),
+                'message-status-updated',
+                {
+                  messageId: savedMessage.id,
+                  chatId: data.chat_id,
+                  message_status: initialStatus,
+                  message: { ...savedMessage, ...updatedMessage },
+                },
+              );
+
+              if (isRead) {
+                await this.sendToUser(
+                  data.receiver_id.toString(),
+                  'message-status-updated',
+                  {
+                    messageId: savedMessage.id,
+                    chatId: data.chat_id,
+                    message_status: MessageStatus.read,
+                    message: { ...savedMessage, ...updatedMessage },
+                  },
+                );
+              }
+            }
+
+            // Actualizar listas de chats de ambos usuarios
+            const [issuerChats, receiverChats] = await Promise.all([
+              this.socketService.getUserChatSummaries(data.issuer_id.toString()),
+              this.socketService.getUserChatSummaries(data.receiver_id.toString()),
+            ]);
+
+            client.emit('get-chats-user', { success: true, chats: issuerChats });
+            this.sendToUser(data.receiver_id.toString(), 'get-chats-user', {
+              success: true,
+              chats: receiverChats,
+            });
+
+            // Notificaciones: job-proposal.service ya crea las de propuesta
+
+            // Actualizar contadores no leídos
+            await Promise.all([
+              this.emitUnreadCount(data.receiver_id),
+              this.emitUnreadCount(data.issuer_id, client.id),
+            ]);
+          } catch (bgError) {
+            this.logger.error('Background processing error after send:', bgError);
+          }
+        })();
+
         this.logger.log(`Message sent successfully by ${user.email}`);
       } else {
         console.log('❌ Error al enviar mensaje:', result.message);
-        this.logger.error(`Failed to send message from ${user.email}:`, result.message);
-        client.emit('send-message-error', { 
-          success: false, 
+        this.logger.error(
+          `Failed to send message from ${user.email}:`,
+          result.message,
+        );
+        client.emit('send-message-error', {
+          success: false,
           message: result.message || 'Error al enviar el mensaje',
-          code: 'SEND_FAILED'
+          code: 'SEND_FAILED',
         });
         console.log('========================================\n');
       }
-
     } catch (error) {
       console.error('❌ Error inesperado en send-message:', error);
       console.error('Stack trace:', error.stack);
       this.logger.error('Unexpected error sending message:', error);
-      
+
       // Enviar error sin desconectar al cliente
-      client.emit('send-message-error', { 
-        success: false, 
+      client.emit('send-message-error', {
+        success: false,
         message: 'Error interno del servidor',
         code: 'INTERNAL_ERROR',
-        details: process.env.NODE_ENV === 'development' ? error.message : undefined
+        details:
+          process.env.NODE_ENV === 'development' ? error.message : undefined,
       });
-      
+
       // NO desconectar al cliente, solo loggear el error
-      this.logger.warn(`Error handled for client ${client.id}, connection maintained`);
+      this.logger.warn(
+        `Error handled for client ${client.id}, connection maintained`,
+      );
     }
   }
 
@@ -660,18 +770,31 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('typing')
   async handleTyping(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { issuer_id: number; receiver_id: number; chat_id: number; is_typing: boolean; room?: string }
+    @MessageBody()
+    data: {
+      issuer_id: number;
+      receiver_id: number;
+      chat_id: number;
+      is_typing: boolean;
+      room?: string;
+    },
   ) {
     try {
       const user = this.socketService.getUser(client.id);
-      
+
       if (!user) {
-        this.logger.warn(`Unauthenticated user attempted to send typing event: ${client.id}`);
+        this.logger.warn(
+          `Unauthenticated user attempted to send typing event: ${client.id}`,
+        );
         return;
       }
 
       // Validar datos requeridos
-      if (data.issuer_id === undefined || data.receiver_id === undefined || data.is_typing === undefined) {
+      if (
+        data.issuer_id === undefined ||
+        data.receiver_id === undefined ||
+        data.is_typing === undefined
+      ) {
         this.logger.warn(`Invalid typing data from user ${user.email}:`, data);
         return;
       }
@@ -683,14 +806,15 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
         chat_id: data.chat_id,
         is_typing: data.is_typing,
         room: data.room,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       };
 
       // Enviar el evento de typing SOLO al receptor
       await this.sendToUser(data.receiver_id.toString(), 'typing', typingData);
 
-      this.logger.log(`Typing event sent from ${data.issuer_id} to ${data.receiver_id}: ${data.is_typing}`);
-
+      this.logger.log(
+        `Typing event sent from ${data.issuer_id} to ${data.receiver_id}: ${data.is_typing}`,
+      );
     } catch (error) {
       this.logger.error('Error handling typing event:', error);
     }
@@ -700,25 +824,26 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @SubscribeMessage('message-received-confirmation')
   async handleMessageReceivedConfirmation(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { messageId: number; userId: number }
+    @MessageBody() data: { messageId: number; userId: number },
   ) {
     try {
       const user = this.socketService.getUser(client.id);
-      
+
       if (!user) {
         client.emit('error', { message: 'User not authenticated' });
         return;
       }
 
-      this.logger.log(`Message ${data.messageId} received confirmation from user ${data.userId}`);
-      
+      this.logger.log(
+        `Message ${data.messageId} received confirmation from user ${data.userId}`,
+      );
+
       // Notificar al emisor que el mensaje fue recibido
       await this.sendToUser(data.userId.toString(), 'message-delivered', {
         messageId: data.messageId,
         receivedBy: user.userId,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       });
-      
     } catch (error) {
       this.logger.error('Error handling message received confirmation:', error);
       client.emit('error', { message: 'Failed to confirm message received' });
@@ -726,68 +851,24 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   @SubscribeMessage('get_online_users')
-  async handleGetOnlineUsers(@ConnectedSocket() client: Socket) {
+  handleGetOnlineUsers(@ConnectedSocket() client: Socket) {
     try {
-      console.log('========================================');
-      console.log('=== EVENTO get_online_users RECIBIDO ===');
-      console.log('========================================');
-      console.log('Socket ID:', client.id);
-      console.log('Timestamp:', new Date().toISOString());
-      
       const user = this.socketService.getUser(client.id);
-      console.log('Usuario autenticado:', user ? { userId: user.userId, email: user.email } : 'No autenticado');
-      
       if (!user) {
-        console.log('❌ Usuario no autenticado, emitiendo error');
         client.emit('error', { message: 'User not authenticated' });
         return;
       }
 
-      // Obtener todos los usuarios y verificar que realmente estén conectados
+      // Retornar lista de usuarios conectados directamente desde el Map (O(1))
+      // El Map se mantiene actualizado por handleConnection/handleDisconnect
       const allUsers = this.socketService.getAllUsers();
-      console.log('Total usuarios en lista (antes de verificar conexión):', allUsers.length);
-      
-      // Verificar que los sockets realmente estén conectados
-      const actuallyConnectedUserIds: number[] = [];
-      
-      if (this.server && this.server.sockets && this.server.sockets.sockets) {
-        for (const userData of allUsers) {
-          try {
-            const socket = this.server.sockets.sockets.get(userData.socketId);
-            if (socket && socket.connected) {
-              const userId = parseInt(userData.userId.toString());
-              if (!actuallyConnectedUserIds.includes(userId)) {
-                actuallyConnectedUserIds.push(userId);
-              }
-            } else {
-              // Socket no está conectado, removerlo de la lista
-              console.log(`⚠️ Socket ${userData.socketId} no está conectado, removiendo...`);
-              this.socketService.removeUser(userData.socketId);
-            }
-          } catch (error) {
-            console.error(`Error verificando socket ${userData.socketId}:`, error);
-            this.socketService.removeUser(userData.socketId);
-          }
-        }
-      } else {
-        // Si no podemos verificar, usar la lista tal cual pero filtrar duplicados
-        const uniqueUserIds = [...new Set(allUsers.map(u => parseInt(u.userId.toString())))];
-        actuallyConnectedUserIds.push(...uniqueUserIds);
-      }
-      
-      console.log('Usuarios realmente conectados:', actuallyConnectedUserIds);
-      console.log('Cantidad de usuarios únicos conectados:', actuallyConnectedUserIds.length);
-      
-      // Emitir array de IDs de usuarios online
-      console.log('Enviando respuesta online_users:', actuallyConnectedUserIds);
-      client.emit('online_users', actuallyConnectedUserIds);
-      
-      console.log(`✅ Online users sent to ${user.email}: ${actuallyConnectedUserIds.length} users`);
-      console.log('========================================\n');
-      
-      this.logger.log(`Online users sent to ${user.email}: ${actuallyConnectedUserIds.length} users`, actuallyConnectedUserIds);
+      const uniqueUserIds = [
+        ...new Set(allUsers.map((u) => parseInt(u.userId.toString()))),
+      ];
+
+      client.emit('online_users', uniqueUserIds);
+      this.logger.log(`Online users sent to ${user.email}: ${uniqueUserIds.length} users`);
     } catch (error) {
-      console.error('❌ Error en get_online_users:', error);
       this.logger.error('Error getting online users:', error);
       client.emit('error', { message: 'Failed to get online users' });
     }
@@ -805,10 +886,15 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       try {
         // Enviar directamente usando Socket.IO - maneja automáticamente si el socket no existe
         this.server.to(userConnection.socketId).emit(event, data);
-        this.logger.log(`✅ Sent '${event}' to user ${userId} (socket: ${userConnection.socketId})`);
+        this.logger.log(
+          `✅ Sent '${event}' to user ${userId} (socket: ${userConnection.socketId})`,
+        );
         return true;
       } catch (error) {
-        this.logger.error(`❌ Error sending '${event}' to user ${userId}:`, error);
+        this.logger.error(
+          `❌ Error sending '${event}' to user ${userId}:`,
+          error,
+        );
         return false;
       }
     }
@@ -820,10 +906,14 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   getConnectedUsers() {
     const users = this.socketService.getAllUsers();
     // Filtrar duplicados por userId
-    const uniqueUsers = users.filter((user, index, self) => 
-      index === self.findIndex(u => u.userId === user.userId)
+    const uniqueUsers = users.filter(
+      (user, index, self) =>
+        index === self.findIndex((u) => u.userId === user.userId),
     );
-    this.logger.log(`Connected users: ${uniqueUsers.length}`, uniqueUsers.map(u => ({ userId: u.userId, email: u.email })));
+    this.logger.log(
+      `Connected users: ${uniqueUsers.length}`,
+      uniqueUsers.map((u) => ({ userId: u.userId, email: u.email })),
+    );
     return uniqueUsers;
   }
 
@@ -834,7 +924,9 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
     const disconnectedUsers: any[] = [];
 
     if (!this.server || !this.server.sockets || !this.server.sockets.sockets) {
-      this.logger.warn(`❌ Server sockets not available for connection status check`);
+      this.logger.warn(
+        `❌ Server sockets not available for connection status check`,
+      );
       return { connectedUsers, disconnectedUsers };
     }
 
@@ -842,22 +934,40 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       try {
         const socket = this.server.sockets.sockets.get(user.socketId);
         if (socket && socket.connected) {
-          connectedUsers.push({ userId: user.userId, email: user.email, socketId: user.socketId });
+          connectedUsers.push({
+            userId: user.userId,
+            email: user.email,
+            socketId: user.socketId,
+          });
         } else {
-          disconnectedUsers.push({ userId: user.userId, email: user.email, socketId: user.socketId });
+          disconnectedUsers.push({
+            userId: user.userId,
+            email: user.email,
+            socketId: user.socketId,
+          });
           // Limpiar usuarios desconectados
           this.socketService.removeUser(user.socketId);
         }
       } catch (error) {
         this.logger.warn(`Error checking socket ${user.socketId}:`, error);
-        disconnectedUsers.push({ userId: user.userId, email: user.email, socketId: user.socketId });
+        disconnectedUsers.push({
+          userId: user.userId,
+          email: user.email,
+          socketId: user.socketId,
+        });
         this.socketService.removeUser(user.socketId);
       }
     }
 
     this.logger.log(`🔍 Connection Status Check:`);
-    this.logger.log(`✅ Actually connected: ${connectedUsers.length}`, connectedUsers);
-    this.logger.log(`❌ Actually disconnected: ${disconnectedUsers.length}`, disconnectedUsers);
+    this.logger.log(
+      `✅ Actually connected: ${connectedUsers.length}`,
+      connectedUsers,
+    );
+    this.logger.log(
+      `❌ Actually disconnected: ${disconnectedUsers.length}`,
+      disconnectedUsers,
+    );
 
     return { connectedUsers, disconnectedUsers };
   }
@@ -893,47 +1003,76 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async notifyNewMessage(messageData: any) {
     try {
       const { issuer_id, receiver_id, chat_id } = messageData;
-      
+
       // Enviar a ambos usuarios específicos
-      await this.sendToUser(issuer_id.toString(), 'new_message_received', messageData);
-      await this.sendToUser(receiver_id.toString(), 'new_message_received', messageData);
-      
+      await this.sendToUser(
+        issuer_id.toString(),
+        'new_message_received',
+        messageData,
+      );
+      await this.sendToUser(
+        receiver_id.toString(),
+        'new_message_received',
+        messageData,
+      );
+
       // También enviar a la sala del chat
-      await this.sendToRoom(`chat_${chat_id}`, 'new_message_received', messageData);
-      
-      this.logger.log(`New message notification sent to users ${issuer_id} and ${receiver_id}`);
+      await this.sendToRoom(
+        `chat_${chat_id}`,
+        'new_message_received',
+        messageData,
+      );
+
+      this.logger.log(
+        `New message notification sent to users ${issuer_id} and ${receiver_id}`,
+      );
     } catch (error) {
       this.logger.error('Error notifying new message:', error);
     }
   }
 
   // Método mejorado para enviar mensajes con múltiples estrategias
-  async sendMessageWithMultipleStrategies(messageData: any, eventName: string = 'new_message') {
+  async sendMessageWithMultipleStrategies(
+    messageData: any,
+    eventName: string = 'new_message',
+  ) {
     try {
       const { issuer_id, receiver_id, chat_id, room } = messageData;
-      
-      this.logger.log(`Sending message with multiple strategies to users ${issuer_id} and ${receiver_id}`);
-      
+
+      this.logger.log(
+        `Sending message with multiple strategies to users ${issuer_id} and ${receiver_id}`,
+      );
+
       let issuerSent = false;
       let receiverSent = false;
-      
+
       // Estrategia 1: Enviar por socket ID específico
       try {
-        issuerSent = await this.sendToUser(issuer_id.toString(), eventName, messageData);
-        receiverSent = await this.sendToUser(receiver_id.toString(), eventName, messageData);
+        issuerSent = await this.sendToUser(
+          issuer_id.toString(),
+          eventName,
+          messageData,
+        );
+        receiverSent = await this.sendToUser(
+          receiver_id.toString(),
+          eventName,
+          messageData,
+        );
       } catch (error) {
         this.logger.warn('Error in strategy 1 (socket ID):', error.message);
       }
-      
+
       // Estrategia 2: Enviar por salas de usuario
       try {
         this.server.to(`user_${issuer_id}`).emit(eventName, messageData);
         this.server.to(`user_${receiver_id}`).emit(eventName, messageData);
-        this.logger.log(`Sent to user rooms: user_${issuer_id}, user_${receiver_id}`);
+        this.logger.log(
+          `Sent to user rooms: user_${issuer_id}, user_${receiver_id}`,
+        );
       } catch (error) {
         this.logger.warn('Error in strategy 2 (user rooms):', error.message);
       }
-      
+
       // Estrategia 3: Enviar por sala de chat
       try {
         this.server.to(`chat_${chat_id}`).emit(eventName, messageData);
@@ -941,30 +1080,41 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       } catch (error) {
         this.logger.warn('Error in strategy 3 (chat room):', error.message);
       }
-      
+
       // Estrategia 4: Enviar por sala específica si existe
       if (room) {
         try {
           this.server.to(room).emit(eventName, messageData);
           this.logger.log(`Sent to specific room: ${room}`);
         } catch (error) {
-          this.logger.warn('Error in strategy 4 (specific room):', error.message);
+          this.logger.warn(
+            'Error in strategy 4 (specific room):',
+            error.message,
+          );
         }
       }
-      
+
       // Estrategia 5: Broadcast global como último recurso
       try {
         this.server.emit(eventName, messageData);
         this.logger.log('Sent via global broadcast');
       } catch (error) {
-        this.logger.warn('Error in strategy 5 (global broadcast):', error.message);
+        this.logger.warn(
+          'Error in strategy 5 (global broadcast):',
+          error.message,
+        );
       }
-      
-      this.logger.log(`Message sent with multiple strategies - Issuer: ${issuerSent}, Receiver: ${receiverSent}`);
-      
+
+      this.logger.log(
+        `Message sent with multiple strategies - Issuer: ${issuerSent}, Receiver: ${receiverSent}`,
+      );
+
       return { issuerSent, receiverSent };
     } catch (error) {
-      this.logger.error('Error sending message with multiple strategies:', error);
+      this.logger.error(
+        'Error sending message with multiple strategies:',
+        error,
+      );
       return { issuerSent: false, receiverSent: false };
     }
   }
@@ -973,50 +1123,61 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async sendRealtimeMessage(messageData: any) {
     try {
       const { issuer_id, receiver_id, chat_id } = messageData;
-      
-      this.logger.log(`📨 Sending real-time message from ${issuer_id} to ${receiver_id}`);
-      
+
+      this.logger.log(
+        `📨 Sending real-time message from ${issuer_id} to ${receiver_id}`,
+      );
+
       // Enviar SOLO al receptor usando múltiples estrategias
       let receiverSent = false;
-      
+
       // Estrategia 1: Socket directo del receptor
       try {
-        receiverSent = await this.sendToUser(receiver_id.toString(), 'received-message', {
-          ...messageData,
-          eventType: 'received-message',
-          timestamp: new Date().toISOString()
-        });
+        receiverSent = await this.sendToUser(
+          receiver_id.toString(),
+          'received-message',
+          {
+            ...messageData,
+            eventType: 'received-message',
+            timestamp: new Date().toISOString(),
+          },
+        );
       } catch (error) {
         this.logger.warn('Error sending to receiver socket:', error.message);
       }
-      
+
       // Estrategia 2: Sala personal del receptor (si no se envió por socket directo)
       if (!receiverSent) {
         try {
           this.server.to(`user_${receiver_id}`).emit('received-message', {
             ...messageData,
             eventType: 'received-message',
-            timestamp: new Date().toISOString()
+            timestamp: new Date().toISOString(),
           });
           receiverSent = true;
         } catch (error) {
           this.logger.warn('Error sending to user room:', error.message);
         }
       }
-      
-      // Estrategia 3: Sala del chat (excluyendo al emisor)
-      try {
-        this.server.to(`chat_${chat_id}`).except(`user_${issuer_id}`).emit('received-message', {
-          ...messageData,
-          eventType: 'received-message',
-          timestamp: new Date().toISOString()
-        });
-      } catch (error) {
-        this.logger.warn('Error sending to chat room:', error.message);
+
+      // Estrategia 3: Sala del chat solo si no llegó por usuario directo
+      if (!receiverSent) {
+        try {
+          this.server
+            .to(`chat_${chat_id}`)
+            .except(`user_${issuer_id}`)
+            .emit('received-message', {
+              ...messageData,
+              eventType: 'received-message',
+              timestamp: new Date().toISOString(),
+            });
+        } catch (error) {
+          this.logger.warn('Error sending to chat room:', error.message);
+        }
       }
-      
+
       this.logger.log(`📨 Real-time message sent - Receiver: ${receiverSent}`);
-      
+
       return { receiverSent };
     } catch (error) {
       this.logger.error('Error sending real-time message:', error);
@@ -1025,13 +1186,19 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   // Método para enviar mensaje a múltiples usuarios
-  async sendToUsers(userIds: string[], event: string, message: any): Promise<number> {
+  async sendToUsers(
+    userIds: string[],
+    event: string,
+    message: any,
+  ): Promise<number> {
     let sentCount = 0;
     for (const userId of userIds) {
       const sent = await this.sendToUser(userId, event, message);
       if (sent) sentCount++;
     }
-    this.logger.log(`Sent event '${event}' to ${sentCount}/${userIds.length} users`);
+    this.logger.log(
+      `Sent event '${event}' to ${sentCount}/${userIds.length} users`,
+    );
     return sentCount;
   }
 
@@ -1043,27 +1210,27 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       if (user) {
         // Actualizar timestamp del último ping
         this.socketService.updateLastPing(client.id);
-        
-        client.emit('pong', { 
+
+        client.emit('pong', {
           timestamp: new Date().toISOString(),
           userId: user.userId,
           socketId: client.id,
-          connected: true
+          connected: true,
         });
         this.logger.log(`Ping received from ${user.email} (${user.userId})`);
       } else {
-        client.emit('pong', { 
+        client.emit('pong', {
           timestamp: new Date().toISOString(),
           connected: false,
-          error: 'User not found'
+          error: 'User not found',
         });
       }
     } catch (error) {
       this.logger.error('Error handling ping:', error);
-      client.emit('pong', { 
+      client.emit('pong', {
         timestamp: new Date().toISOString(),
         connected: false,
-        error: error.message
+        error: error.message,
       });
     }
   }
@@ -1073,38 +1240,45 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async handleUserDisconnect(@ConnectedSocket() client: Socket) {
     try {
       const user = this.socketService.getUser(client.id);
-      
+
       if (user) {
-        console.log('Usuario solicitando desconexión:', { userId: user.userId, email: user.email });
-        
+        console.log('Usuario solicitando desconexión:', {
+          userId: user.userId,
+          email: user.email,
+        });
+
         // Obtener usuarios que tienen chats con este usuario
-        const userIdsWithChats = await this.socketService.getUserIdsWithChats(user.userId.toString());
-        
+        const userIdsWithChats = await this.socketService.getUserIdsWithChats(
+          user.userId.toString(),
+        );
+
         // Remover usuario de la lista de conectados
         this.socketService.removeUser(client.id);
-        
+
         // Notificar a usuarios que tienen chats con este usuario
         for (const relatedUserId of userIdsWithChats) {
           await this.sendToUser(relatedUserId.toString(), 'user-offline', {
             user_id: user.userId,
             is_online: false,
-            timestamp: new Date().toISOString()
+            timestamp: new Date().toISOString(),
           });
         }
-        
+
         // Emitir user-status-changed a todos los usuarios conectados
         if (this.server) {
           this.server.emit('user-status-changed', {
             user_id: user.userId,
             is_online: false,
-            timestamp: new Date().toISOString()
+            timestamp: new Date().toISOString(),
           });
         }
-        
+
         // Desconectar el socket
         client.disconnect();
-        
-        this.logger.log(`User ${user.email} disconnected via user-disconnect event`);
+
+        this.logger.log(
+          `User ${user.email} disconnected via user-disconnect event`,
+        );
       }
     } catch (error) {
       this.logger.error('Error handling user-disconnect:', error);
@@ -1120,38 +1294,43 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       console.log('========================================');
       console.log('Socket ID:', client.id);
       console.log('Timestamp:', new Date().toISOString());
-      
+
       const user = this.socketService.getUser(client.id);
-      
+
       if (user) {
-        console.log('Usuario cerrando sesión:', { userId: user.userId, email: user.email });
-        
+        console.log('Usuario cerrando sesión:', {
+          userId: user.userId,
+          email: user.email,
+        });
+
         // Obtener usuarios que tienen chats con este usuario
-        const userIdsWithChats = await this.socketService.getUserIdsWithChats(user.userId.toString());
+        const userIdsWithChats = await this.socketService.getUserIdsWithChats(
+          user.userId.toString(),
+        );
         console.log('Usuarios con chats relacionados:', userIdsWithChats);
-        
+
         // Notificar a usuarios que tienen chats con este usuario que está offline
         for (const relatedUserId of userIdsWithChats) {
           await this.sendToUser(relatedUserId.toString(), 'user-offline', {
             user_id: user.userId,
             is_online: false,
-            timestamp: new Date().toISOString()
+            timestamp: new Date().toISOString(),
           });
         }
-        
+
         // Remover usuario de la lista de conectados
         this.socketService.removeUser(client.id);
         console.log('Usuario removido de la lista de conectados');
-        
+
         // Confirmar logout al cliente
         client.emit('logout-success', {
           message: 'Sesión cerrada exitosamente',
-          timestamp: new Date().toISOString()
+          timestamp: new Date().toISOString(),
         });
-        
+
         // Desconectar el socket
         client.disconnect();
-        
+
         console.log('✅ Logout completado');
         console.log('========================================\n');
       } else {
@@ -1172,63 +1351,119 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
     try {
       const user = this.socketService.getUser(client.id);
       const isConnected = client.connected;
-      
+
       client.emit('connection-status', {
         connected: isConnected,
         authenticated: !!user,
         userId: user?.userId,
         email: user?.email,
         socketId: client.id,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       });
-      
-      this.logger.log(`Connection check for ${user?.email || 'unknown'} - Connected: ${isConnected}`);
+
+      this.logger.log(
+        `Connection check for ${user?.email || 'unknown'} - Connected: ${isConnected}`,
+      );
     } catch (error) {
       this.logger.error('Error checking connection:', error);
       client.emit('connection-status', {
         connected: false,
         authenticated: false,
         error: error.message,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       });
     }
   }
 
-  // Método para unirse automáticamente a salas de chat
+  // Método para unirse automáticamente a salas de chat (cuando el usuario abre el chat)
   @SubscribeMessage('join-chat')
-  async handleJoinChat(client: Socket, data: { chatId: string; userId: string }) {
+  async handleJoinChat(
+    client: Socket,
+    data: { chatId: string; userId: string },
+  ) {
     try {
       const user = this.socketService.getUser(client.id);
-      
+
       if (!user) {
-        client.emit('join-chat-error', { 
-          success: false, 
+        client.emit('join-chat-error', {
+          success: false,
           message: 'Usuario no autenticado',
-          code: 'UNAUTHENTICATED'
+          code: 'UNAUTHENTICATED',
         });
         return;
       }
 
+      const chatId = parseInt(data.chatId);
+      const userId = parseInt(data.userId);
+
+      // Registrar que el usuario tiene este chat abierto
+      this.socketService.addOpenChat(userId, chatId);
+
       // Unirse a la sala del chat
       client.join(`chat_${data.chatId}`);
-      
+
       // También unirse a la sala personal del usuario
       client.join(`user_${data.userId}`);
-      
-      client.emit('join-chat-success', { 
-        success: true, 
+
+      client.emit('join-chat-success', {
+        success: true,
         message: 'Unido al chat exitosamente',
         chatId: data.chatId,
-        userId: data.userId
+        userId: data.userId,
       });
-      
+
       this.logger.log(`User ${user.email} joined chat ${data.chatId}`);
     } catch (error) {
       this.logger.error('Error joining chat:', error);
-      client.emit('join-chat-error', { 
-        success: false, 
+      client.emit('join-chat-error', {
+        success: false,
         message: 'Error al unirse al chat',
-        code: 'JOIN_ERROR'
+        code: 'JOIN_ERROR',
+      });
+    }
+  }
+
+  // Método para salir de un chat (cuando el usuario cierra el chat)
+  @SubscribeMessage('leave-chat')
+  async handleLeaveChat(
+    client: Socket,
+    data: { chatId: string; userId: string },
+  ) {
+    try {
+      const user = this.socketService.getUser(client.id);
+
+      if (!user) {
+        client.emit('leave-chat-error', {
+          success: false,
+          message: 'Usuario no autenticado',
+          code: 'UNAUTHENTICATED',
+        });
+        return;
+      }
+
+      const chatId = parseInt(data.chatId);
+      const userId = parseInt(data.userId);
+
+      // Remover el chat de la lista de chats abiertos del usuario
+      this.socketService.removeOpenChat(userId, chatId);
+
+      // Salir de la sala del chat
+      client.leave(`chat_${data.chatId}`);
+
+      client.emit('leave-chat-success', {
+        success: true,
+        message: 'Salió del chat exitosamente',
+        chatId: data.chatId,
+        userId: data.userId,
+      });
+
+      this.logger.log(`User ${user.email} left chat ${data.chatId}`);
+    } catch (error) {
+      this.logger.error('Error leaving chat:', error);
+      client.emit('leave-chat-error', {
+        success: false,
+        message: 'Error al salir del chat',
+        code: 'LEAVE_ERROR',
       });
     }
   }
@@ -1238,13 +1473,14 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   async handleConnectionChats(client: Socket, userId: string) {
     try {
       const user = this.socketService.getUser(client.id);
-      
+
       if (!user) {
         client.emit('error', { message: 'User not authenticated' });
         return;
       }
 
-      const chatSummaries = await this.socketService.getUserChatSummaries(userId);
+      const chatSummaries =
+        await this.socketService.getUserChatSummaries(userId);
       client.emit('connectionChats', chatSummaries);
     } catch (error) {
       this.logger.error('Error getting chat summaries:', error);
@@ -1279,10 +1515,13 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       console.log('Socket ID:', client.id);
       console.log('Timestamp:', new Date().toISOString());
       console.log('Data recibida:', JSON.stringify(data, null, 2));
-      
+
       const user = this.socketService.getUser(client.id);
-      console.log('Usuario autenticado:', user ? { userId: user.userId, email: user.email } : 'No autenticado');
-      
+      console.log(
+        'Usuario autenticado:',
+        user ? { userId: user.userId, email: user.email } : 'No autenticado',
+      );
+
       if (!user) {
         console.log('❌ Usuario no autenticado');
         client.emit('error', { message: 'User not authenticated' });
@@ -1293,46 +1532,55 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       // Obtener chat_id del previous_message
       const chatId = data.user?.previous_message?.chat_id;
       console.log('Chat ID extraído:', chatId);
-      
+
       if (!chatId) {
         console.log('❌ Chat ID no encontrado en previous_message');
-        client.emit('error', { message: 'Chat ID not found in previous_message' });
+        client.emit('error', {
+          message: 'Chat ID not found in previous_message',
+        });
         console.log('========================================\n');
         return;
       }
 
-      console.log(`📖 Marcando mensajes como leídos para usuario ${user.userId} en chat ${chatId}`);
-      
+      console.log(
+        `📖 Marcando mensajes como leídos para usuario ${user.userId} en chat ${chatId}`,
+      );
+
       // Marcar todos los mensajes del chat como leídos
       await this.socketService.markMessagesAsRead(chatId, user.userId);
       console.log('✅ Mensajes marcados como leídos');
 
       // Obtener chats actualizados para el usuario actual
       console.log('📋 Obteniendo chats actualizados del usuario...');
-      const userChats = await this.socketService.getUserChatSummaries(user.userId.toString());
+      const userChats = await this.socketService.getUserChatSummaries(
+        user.userId.toString(),
+      );
       console.log(`Chats del usuario:`, userChats.length, 'chats');
-      
+
       // Obtener el otro usuario del chat para actualizar sus chats también
       // Acceder a prisma a través del servicio
       const prismaService = (this.socketService as any).prisma;
       const chat = await prismaService.chat.findUnique({
         where: { id: chatId },
-        select: { issuer_id: true, receiver_id: true }
+        select: { issuer_id: true, receiver_id: true },
       });
       console.log('Chat encontrado:', chat);
 
       if (chat) {
-        const otherUserId = chat.issuer_id === user.userId ? chat.receiver_id : chat.issuer_id;
+        const otherUserId =
+          chat.issuer_id === user.userId ? chat.receiver_id : chat.issuer_id;
         console.log('ID del otro usuario:', otherUserId);
-        
-        const otherUserChats = await this.socketService.getUserChatSummaries(otherUserId.toString());
+
+        const otherUserChats = await this.socketService.getUserChatSummaries(
+          otherUserId.toString(),
+        );
         console.log(`Chats del otro usuario:`, otherUserChats.length, 'chats');
-        
+
         // Emitir actualización al otro usuario si está conectado
         console.log('📥 Actualizando chats del otro usuario...');
         await this.sendToUser(otherUserId.toString(), 'get-chats-user', {
           success: true,
-          chats: otherUserChats
+          chats: otherUserChats,
         });
       }
 
@@ -1340,19 +1588,32 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       console.log('📥 Emitiendo actualización de chats al usuario actual...');
       client.emit('get-chats-user', {
         success: true,
-        chats: userChats
+        chats: userChats,
+      });
+
+      // Emitir evento específico de chat marcado como leído para actualizar solo ese chat
+      console.log('📥 Emitiendo evento chat-marked-as-read...');
+      client.emit('chat-marked-as-read', {
+        success: true,
+        chat_id: chatId,
+        unread_count: 0, // Ya no hay mensajes no leídos
+        has_unread_messages: false,
+        timestamp: new Date().toISOString(),
       });
 
       // Actualizar total de mensajes no leídos para ambos usuarios
       await this.emitUnreadCount(user.userId, client.id);
       if (chat) {
-        const otherUserId = chat.issuer_id === user.userId ? chat.receiver_id : chat.issuer_id;
+        const otherUserId =
+          chat.issuer_id === user.userId ? chat.receiver_id : chat.issuer_id;
         await this.emitUnreadCount(otherUserId);
       }
 
       console.log('✅ Proceso de messageRead completado');
       console.log('========================================\n');
-      this.logger.log(`Messages marked as read for user ${user.userId} in chat ${chatId}`);
+      this.logger.log(
+        `Messages marked as read for user ${user.userId} in chat ${chatId}`,
+      );
     } catch (error) {
       console.error('❌ Error en messageRead:', error);
       console.error('Stack trace:', error.stack);
@@ -1373,7 +1634,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       // Procesar nuevo mensaje
       const result = await this.socketService.sendNewMessage(messageData);
-      
+
       // Enviar a todos los usuarios conectados
       this.server.emit('newMessage', result);
     } catch (error) {

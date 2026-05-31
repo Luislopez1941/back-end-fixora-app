@@ -6,8 +6,9 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 // Enums
@@ -50,6 +51,13 @@ enum MessageType {
   proposal
 }
 
+enum MessageStatus {
+  sent // Mensaje enviado (en el servidor)
+  delivered // Mensaje entregado (llegó al dispositivo del receptor)
+  read // Mensaje leído/visto (el receptor abrió el chat)
+  failed // Mensaje fallido (no se pudo enviar)
+}
+
 enum ProposalStatus {
   active
   canceled
@@ -68,9 +76,48 @@ enum ProposalStatus {
 enum ReservationStatus {
   pending
   confirmed
+  in_progress
+  finished_work
+  completed_work
+  payment_pending
+  payment_completed
   cancelled
   completed
   rejected
+}
+
+/// Ciclo de una venta (servicio/producto cobrado o anulado).
+enum SaleStatus {
+  /// Borrador: líneas aún editables.
+  draft
+  /// Emitida, pendiente de cobro.
+  pending
+  /// Saldada / cobrada.
+  paid
+  /// Cancelada / anulada (sin efecto fiscal salvo reglas de factura).
+  cancelled
+  /// Reembolsada (opcional).
+  refunded
+}
+
+/// Quién compra / paga un material o requerimiento extra del trabajo.
+enum WorkExtraPurchaser {
+  provider
+  client
+}
+
+/// Origen del material extra (cita, trabajo publicado o propuesta).
+enum WorkExtraSourceType {
+  job
+  reservation
+  proposal
+}
+
+/// Estado del comprobante fiscal (factura / prefactura) ligado a la venta.
+enum InvoiceFiscalStatus {
+  draft
+  issued
+  cancelled
 }
 
 enum NotificationType {
@@ -93,35 +140,86 @@ enum NotificationType {
   system
 }
 
+enum CatalogDiscountType {
+  percentage
+  fixed_amount
+}
+
+enum CatalogPromotionScope {
+  all_catalog
+  category
+  item
+}
+
+enum CatalogItemType {
+  service
+  article
+}
+
+enum CompanyType {
+  individual
+  business
+}
+
+enum CompanyMembershipRole {
+  owner
+  admin
+  manager
+  staff
+}
+
+enum IndustryCode {
+  beauty
+  mechanic
+  phone_repair
+  health
+  home_services
+  retail
+  other
+}
+
+enum CrmWidgetType {
+  kanban
+  calendar
+  pipeline
+  inbox
+  metrics
+  custom
+}
+
 // Models
 model User {
-  id               Int     @id @default(autoincrement())
-  first_name       String  @db.VarChar(255)
-  second_name      String? @db.VarChar(255)
-  first_surname    String  @db.VarChar(255)
-  second_last_name String? @db.VarChar(255)
-  country          String? @db.VarChar(255)
-  email            String  @unique @db.VarChar(255)
-  password         String  @db.VarChar(255)
-  profilePhoto     String? @db.Text
-  background       String? @db.Text
-  workPhotos       Json?
-  phone            String  @db.VarChar(255)
-  description      String? @default("") @db.Text
-  gender           String? @db.VarChar(50)
-  age              Int?
-  professions      Json?
-  starts           Json?
-  verified         Boolean @default(false)
+  id                    Int     @id @default(autoincrement())
+  first_name            String  @db.VarChar(255)
+  second_name           String? @db.VarChar(255)
+  first_surname         String  @db.VarChar(255)
+  second_last_name      String? @db.VarChar(255)
+  country               String? @db.VarChar(255)
+  email                 String  @unique @db.VarChar(255)
+  password              String  @db.VarChar(255)
+  profilePhoto          String? @db.Text
+  background            String? @db.Text
+  workPhotos            Json?
+  phone                 String  @db.VarChar(255)
+  description           String? @default("") @db.Text
+  gender                String? @db.VarChar(50)
+  age                   Int?
+  professions           Json?
+  starts                Json?
+  verified              Boolean @default(false)
+  send_proposal_enabled Boolean @default(true)
+  catalog_enabled       Boolean @default(false)
 
-  calendar Json?
+  calendar         Json?
   calendar_enabled Boolean @default(false)
+
+  /// Work schedule (free-form JSON, e.g. time ranges per weekday).
+  work_schedule Json?
 
   birthdate       DateTime?
   completed_works Int       @default(0)
   paid_jobs       Int       @default(0)
   finished_works  Int       @default(0)
-
 
   //////////////////////Facturacion///////////////////////////
   income_month           Float @default(0.0)
@@ -138,8 +236,11 @@ model User {
   reviewsCount Int   @default(0)
   rating       Float @default(0.0)
 
-  dni       String?   @db.VarChar(50)
-  type_user UserType?
+  dni          String?       @db.VarChar(50)
+  type_user    UserType?
+  /// Tipo de cuenta (texto libre, ej. personal, business).
+  account_type String?       @db.VarChar(120)
+  crm_industry IndustryCode?
 
   // Google Maps Location Data
   location_address  String? @db.Text
@@ -147,32 +248,326 @@ model User {
   location_lng      Float?
   location_place_id String? @db.VarChar(255)
   location_bounds   Json?
-  
+
   // Structured Location Data
-  location_street     String? @db.VarChar(255)  // Calle y número
-  location_colony     String? @db.VarChar(255)  // Colonia/Barrio
-  location_city       String? @db.VarChar(255)  // Ciudad/Municipio
-  location_state       String? @db.VarChar(255)  // Estado
-  location_postal_code String? @db.VarChar(10)   // Código postal
-  location_country    String? @db.VarChar(255)  // País
+  location_street      String? @db.VarChar(255) // Calle y número
+  location_colony      String? @db.VarChar(255) // Colonia/Barrio
+  location_city        String? @db.VarChar(255) // Ciudad/Municipio
+  location_state       String? @db.VarChar(255) // Estado
+  location_postal_code String? @db.VarChar(10) // Código postal
+  location_country     String? @db.VarChar(255) // País
+
+  /// Punto de trabajo / consultorio: { note?, latitude?, longitude? } (JSON en Postgres)
+  work_location        Json?
+  work_location_status Boolean @default(false)
+
+  /// Cómo ofrece el servicio el trabajador: "home" | "on_site" | "both" (strings en inglés, ver constantes en API)
+  individual_service_delivery_mode String? @db.VarChar(100)
+
+  /// Es dueño de más de una fila en `companies` (se actualiza con la API al crear/eliminar empresas).
+  has_multiple_companies Boolean @default(false)
 
   // Relaciones inversas
-  jobs             Job[]
-  sentMessages     Message[]     @relation("MessageSender")
-  receivedMessages Message[]     @relation("MessageReceiver")
-  user1Chats       Chat[]        @relation("ChatIssuer")
-  user2Chats       Chat[]        @relation("ChatReceiver")
-  proposals        JobProposal[]
-  reviews          Review[]      @relation("ReviewUser")
-  issuedReservations Reservation[] @relation("ReservationIssuer")
-  receivedReservations Reservation[] @relation("ReservationReceiver")
-  receivedNotifications Notification[] @relation("NotificationReceiver")
-  sentNotifications     Notification[] @relation("NotificationSender")
+  jobs                           Job[]
+  sentMessages                   Message[]                      @relation("MessageSender")
+  receivedMessages               Message[]                      @relation("MessageReceiver")
+  user1Chats                     Chat[]                         @relation("ChatIssuer")
+  user2Chats                     Chat[]                         @relation("ChatReceiver")
+  proposals                      JobProposal[]
+  reviews                        Review[]                       @relation("ReviewUser")
+  issuedReservations             Reservation[]                  @relation("ReservationIssuer")
+  receivedReservations           Reservation[]                  @relation("ReservationReceiver")
+  receivedNotifications          Notification[]                 @relation("NotificationReceiver")
+  sentNotifications              Notification[]                 @relation("NotificationSender")
+  catalogItems                   CatalogItem[]
+  catalogItemTemplates           CatalogItemTemplate[]
+  catalogPromotions              CatalogPromotion[]             @relation("CatalogPromotionOwner")
+  catalogCoupons                 CatalogCoupon[]                @relation("CatalogCouponOwner")
+  couponRedemptions              CatalogCouponRedemption[]      @relation("CatalogCouponRedeemer")
+  catalogCategories              CatalogCategory[]
+  ownedCompanies                 Company[]                      @relation("CompanyOwner")
+  companyMemberships             UserCompanyMembership[]
+  personnels                     Personnel[]
+  paymentMethodTypes             PaymentMethodType[]
+  paymentMethodTypeScopeStatuses PaymentMethodTypeScopeStatus[] @relation("PaymentMethodTypeScopeStatusUser")
+  personnelTransfersMoved        PersonnelTransfer[]            @relation("PersonnelTransferMovedBy")
+  salesAsCustomer                Sale[]                         @relation("SaleCustomer")
+  salesAsSeller                  Sale[]                         @relation("SaleSeller")
+  createdWorkExtraItems          WorkExtraItem[]                @relation("WorkExtraItemCreator")
 
   @@map("users")
 }
 
+model Company {
+  id                Int          @id @default(autoincrement())
+  owner_user_id     Int
+  type              CompanyType  @default(business)
+  industry          IndustryCode @default(other)
+  legal_name        String       @db.VarChar(255)
+  trade_name        String?      @db.VarChar(255)
+  tax_id            String?      @db.VarChar(120)
+  email             String?      @db.VarChar(255)
+  phone             String?      @db.VarChar(255)
+  description       String?      @db.Text
+  /// Palabras clave / sinónimos para el buscador (texto libre o separado por comas).
+  search_tags       String?      @db.Text
+  /// Mismo formato que `users.professions`: array JSON `[{ id, name, ... }]`.
+  professions       Json?
+  // Google Maps Location Data (propia de la empresa)
+  location_address  String?      @db.Text
+  location_lat      Float?
+  location_lng      Float?
+  location_place_id String?      @db.VarChar(255)
+  location_bounds   Json?
 
+  // Structured Location Data
+  location_street       String?  @db.VarChar(255)
+  location_colony       String?  @db.VarChar(255)
+  location_city         String?  @db.VarChar(255)
+  location_state        String?  @db.VarChar(255)
+  location_postal_code  String?  @db.VarChar(10)
+  location_country      String?  @db.VarChar(255)
+  send_proposal_enabled Boolean  @default(false)
+  /// Estructura de citas / agenda de la empresa (similar a users.calendar).
+  calendar              Json?
+  /// Boton para activar/desactivar reservas por calendario de empresa.
+  calendar_enabled      Boolean  @default(false)
+  /// Boton para activar/desactivar visualizacion del mapa de empresa.
+  map_enabled           Boolean  @default(false)
+  /// Activa catalogos de la empresa (en ingles).
+  catalog_enabled       Boolean  @default(false)
+  /// Más de una sucursal en `company_branches` (se actualiza al crear sucursales / según conteo).
+  has_multiple_branches Boolean  @default(false)
+  logo_url              String?  @db.Text
+  website_url           String?  @db.Text
+  is_active             Boolean  @default(true)
+  created_at            DateTime @default(now())
+  updated_at            DateTime @default(now())
+
+  owner                          User                           @relation("CompanyOwner", fields: [owner_user_id], references: [id], onDelete: Restrict)
+  branches                       CompanyBranch[]
+  memberships                    UserCompanyMembership[]
+  templateConfigs                CompanyTemplateConfig[]
+  businessHours                  BusinessHour[]
+  catalogItems                   CatalogItem[]
+  catalogItemTemplates           CatalogItemTemplate[]
+  catalogCategories              CatalogCategory[]
+  catalogPromotions              CatalogPromotion[]
+  catalogCoupons                 CatalogCoupon[]
+  personnels                     Personnel[]
+  paymentMethodTypes             PaymentMethodType[]
+  paymentMethodTypeScopeStatuses PaymentMethodTypeScopeStatus[] @relation("PaymentMethodTypeScopeStatusCompany")
+  personnelTransfersFrom         PersonnelTransfer[]            @relation("PersonnelTransferFromCompany")
+  personnelTransfersTo           PersonnelTransfer[]            @relation("PersonnelTransferToCompany")
+  sales                          Sale[]
+
+  @@unique([tax_id])
+  @@index([owner_user_id])
+  @@index([type, is_active])
+  @@index([location_place_id])
+  @@map("companies")
+}
+
+model CompanyBranch {
+  id                   Int           @id @default(autoincrement())
+  company_id           Int
+  industry_override    IndustryCode?
+  name                 String        @db.VarChar(255)
+  code                 String?       @db.VarChar(80)
+  phone                String?       @db.VarChar(255)
+  email                String?       @db.VarChar(255)
+  address              String?       @db.Text
+  photo_url            String?       @db.Text
+  /// Etiquetas de búsqueda para la sucursal (sinónimos, zona, servicios, etc.).
+  search_tags          String?       @db.Text
+  /// Profesiones/servicios de esta sucursal; mismo formato que `users.professions`.
+  professions          Json?
+  location_lat         Float?
+  location_lng         Float?
+  location_place_id    String?       @db.VarChar(255)
+  location_bounds      Json?
+  location_street      String?       @db.VarChar(255)
+  location_colony      String?       @db.VarChar(255)
+  location_city        String?       @db.VarChar(255)
+  location_state       String?       @db.VarChar(255)
+  location_postal_code String?       @db.VarChar(10)
+  location_country     String?       @db.VarChar(255)
+  is_main              Boolean       @default(false)
+  is_active            Boolean       @default(true)
+  created_at           DateTime      @default(now())
+  updated_at           DateTime      @default(now())
+
+  company                        Company                        @relation(fields: [company_id], references: [id], onDelete: Cascade)
+  memberships                    UserCompanyMembership[]
+  templateConfigs                BranchTemplateConfig[]
+  businessHours                  BusinessHour[]
+  catalogItems                   CatalogItem[]
+  catalogItemTemplates           CatalogItemTemplate[]
+  catalogCategories              CatalogCategory[]
+  catalogPromotions              CatalogPromotion[]
+  catalogCoupons                 CatalogCoupon[]
+  personnels                     Personnel[]
+  paymentMethodTypes             PaymentMethodType[]
+  paymentMethodTypeScopeStatuses PaymentMethodTypeScopeStatus[] @relation("PaymentMethodTypeScopeStatusBranch")
+  personnelTransfersFrom         PersonnelTransfer[]            @relation("PersonnelTransferFromBranch")
+  personnelTransfersTo           PersonnelTransfer[]            @relation("PersonnelTransferToBranch")
+  sales                          Sale[]
+
+  @@unique([company_id, code])
+  @@index([company_id, is_active])
+  @@map("company_branches")
+}
+
+model UserCompanyMembership {
+  id                 Int                   @id @default(autoincrement())
+  user_id            Int
+  company_id         Int
+  branch_id          Int?
+  role               CompanyMembershipRole @default(staff)
+  is_default_company Boolean               @default(false)
+  is_default_branch  Boolean               @default(false)
+  is_active          Boolean               @default(true)
+  invited_at         DateTime?
+  joined_at          DateTime              @default(now())
+  created_at         DateTime              @default(now())
+  updated_at         DateTime              @default(now())
+
+  user    User           @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  company Company        @relation(fields: [company_id], references: [id], onDelete: Cascade)
+  branch  CompanyBranch? @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+
+  @@unique([user_id, company_id, branch_id], name: "unique_user_company_branch_membership")
+  @@index([company_id, role, is_active])
+  @@index([user_id, is_active])
+  @@index([branch_id, is_active])
+  @@map("user_company_memberships")
+}
+
+model IndustryTemplate {
+  id          Int          @id @default(autoincrement())
+  code        String       @unique @db.VarChar(120)
+  name        String       @db.VarChar(255)
+  industry    IndustryCode
+  description String?      @db.Text
+  is_default  Boolean      @default(false)
+  is_active   Boolean      @default(true)
+  settings    Json?
+  created_at  DateTime     @default(now())
+  updated_at  DateTime     @default(now())
+
+  views          IndustryTemplateView[]
+  fields         IndustryTemplateField[]
+  companyConfigs CompanyTemplateConfig[]
+  branchConfigs  BranchTemplateConfig[]
+
+  @@index([industry, is_active])
+  @@map("industry_templates")
+}
+
+model IndustryTemplateView {
+  id          Int           @id @default(autoincrement())
+  template_id Int
+  key         String        @db.VarChar(120)
+  title       String        @db.VarChar(255)
+  widget_type CrmWidgetType
+  sort_order  Int           @default(0)
+  is_default  Boolean       @default(false)
+  is_active   Boolean       @default(true)
+  config      Json?
+  created_at  DateTime      @default(now())
+  updated_at  DateTime      @default(now())
+
+  template IndustryTemplate @relation(fields: [template_id], references: [id], onDelete: Cascade)
+
+  @@unique([template_id, key])
+  @@index([template_id, is_active])
+  @@map("industry_template_views")
+}
+
+model IndustryTemplateField {
+  id          Int      @id @default(autoincrement())
+  template_id Int
+  entity      String   @db.VarChar(120) // lead | contact | appointment | ticket
+  field_key   String   @db.VarChar(120)
+  label       String   @db.VarChar(255)
+  field_type  String   @db.VarChar(80) // text | number | select | date | bool
+  is_required Boolean  @default(false)
+  is_visible  Boolean  @default(true)
+  sort_order  Int      @default(0)
+  options     Json?
+  rules       Json?
+  created_at  DateTime @default(now())
+  updated_at  DateTime @default(now())
+
+  template IndustryTemplate @relation(fields: [template_id], references: [id], onDelete: Cascade)
+
+  @@unique([template_id, entity, field_key])
+  @@index([template_id, entity])
+  @@map("industry_template_fields")
+}
+
+model CompanyTemplateConfig {
+  id                 Int      @id @default(autoincrement())
+  company_id         Int
+  template_id        Int
+  is_active          Boolean  @default(true)
+  stages             Json?
+  form_layout        Json?
+  automations        Json?
+  appointment_config Json?
+  created_at         DateTime @default(now())
+  updated_at         DateTime @default(now())
+
+  company  Company          @relation(fields: [company_id], references: [id], onDelete: Cascade)
+  template IndustryTemplate @relation(fields: [template_id], references: [id], onDelete: Restrict)
+
+  @@unique([company_id, template_id])
+  @@index([company_id, is_active])
+  @@map("company_template_configs")
+}
+
+model BranchTemplateConfig {
+  id                 Int      @id @default(autoincrement())
+  branch_id          Int
+  template_id        Int
+  is_active          Boolean  @default(true)
+  stages             Json?
+  form_layout        Json?
+  automations        Json?
+  appointment_config Json?
+  created_at         DateTime @default(now())
+  updated_at         DateTime @default(now())
+
+  branch   CompanyBranch    @relation(fields: [branch_id], references: [id], onDelete: Cascade)
+  template IndustryTemplate @relation(fields: [template_id], references: [id], onDelete: Restrict)
+
+  @@unique([branch_id, template_id])
+  @@index([branch_id, is_active])
+  @@map("branch_template_configs")
+}
+
+model BusinessHour {
+  id           Int      @id @default(autoincrement())
+  company_id   Int
+  branch_id    Int?
+  day_of_week  Int // 0-6
+  open_time    String   @db.VarChar(5) // HH:mm
+  close_time   String   @db.VarChar(5) // HH:mm
+  break_start  String?  @db.VarChar(5) // HH:mm
+  break_end    String?  @db.VarChar(5) // HH:mm
+  timezone     String   @default("America/Mexico_City") @db.VarChar(120)
+  slot_minutes Int      @default(30)
+  is_active    Boolean  @default(true)
+  created_at   DateTime @default(now())
+  updated_at   DateTime @default(now())
+
+  company Company        @relation(fields: [company_id], references: [id], onDelete: Cascade)
+  branch  CompanyBranch? @relation(fields: [branch_id], references: [id], onDelete: Cascade)
+
+  @@index([company_id, day_of_week, is_active])
+  @@index([branch_id, day_of_week, is_active])
+  @@map("business_hours")
+}
 
 model Job {
   id          Int        @id @default(autoincrement())
@@ -200,12 +595,12 @@ model Job {
   updated_at     DateTime @default(now())
 
   //////////////////////Rating///////////////////////////
-  rating_status_reviwer Boolean      @default(false)
-  rating_status_receiver Boolean      @default(false)
-  review_status_reviewer Boolean      @default(false)
-  review_status_receiver Boolean      @default(false)
-  rating_reviewer        Int?         // Calificación de 1 a 5
-  rating_receiver        Int?         // Calificación de 1 a 5
+  rating_status_reviwer  Boolean @default(false)
+  rating_status_receiver Boolean @default(false)
+  review_status_reviewer Boolean @default(false)
+  review_status_receiver Boolean @default(false)
+  rating_reviewer        Int? // Calificación de 1 a 5
+  rating_receiver        Int? // Calificación de 1 a 5
 
   // Google Maps Location Data
   location_address  String? @db.Text
@@ -213,20 +608,21 @@ model Job {
   location_lng      Float?
   location_place_id String? @db.VarChar(255)
   location_bounds   Json?
-  
+
   // Structured Location Data
-  location_street     String? @db.VarChar(255)  // Calle y número
-  location_colony     String? @db.VarChar(255)  // Colonia/Barrio
-  location_city       String? @db.VarChar(255)  // Ciudad/Municipio
-  location_state       String? @db.VarChar(255)  // Estado
-  location_postal_code String? @db.VarChar(10)   // Código postal
-  location_country    String? @db.VarChar(255)  // País
+  location_street      String? @db.VarChar(255) // Calle y número
+  location_colony      String? @db.VarChar(255) // Colonia/Barrio
+  location_city        String? @db.VarChar(255) // Ciudad/Municipio
+  location_state       String? @db.VarChar(255) // Estado
+  location_postal_code String? @db.VarChar(10) // Código postal
+  location_country     String? @db.VarChar(255) // País
 
   // Relaciones
   user User @relation(fields: [id_user], references: [id], onDelete: Cascade)
 
   // Relaciones inversas
   notifications Notification[]
+  workExtraItems WorkExtraItem[]
 
   @@map("jobs")
 }
@@ -258,19 +654,22 @@ model Chat {
 }
 
 model Message {
-  id                  Int         @id @default(autoincrement())
+  id                  Int           @id @default(autoincrement())
   issuer_id           Int
   receiver_id         Int
   chat_id             Int
-  message             String?     @db.Text
+  message             String?       @db.Text
   title               String?
   type_message        MessageType
-  created_at          DateTime    @default(now())
-  updated_at          DateTime    @default(now())
-  unread_count        Int         @default(0)
+  created_at          DateTime      @default(now())
+  updated_at          DateTime      @default(now())
+  unread_count        Int           @default(0)
   last_message_sender String
-  message_status      String
-  is_online           Boolean     @default(true)
+  message_status      MessageStatus @default(sent) // Estado del mensaje: sent, delivered, read, failed
+  is_online           Boolean       @default(true)
+  is_read             Boolean       @default(false) // Si el mensaje ha sido leído (para conteo rápido)
+  read_at             DateTime? // Fecha en que se leyó el mensaje (cuando message_status = read)
+  delivered_at        DateTime? // Fecha en que se entregó el mensaje (cuando message_status = delivered)
 
   // Relaciones
   issuer   User @relation("MessageSender", fields: [issuer_id], references: [id])
@@ -284,45 +683,51 @@ model Message {
 }
 
 model JobProposal {
-  id          Int            @id @default(autoincrement())
-  message_id  Int            @unique
-  user_id     Int
-  issuer_id   Int
-  receiver_id Int
-  title       String
-  description String?        @db.Text
-  images      Json?
-  status      ProposalStatus @default(active)
-  created_at  DateTime       @default(now())
-  updated_at  DateTime       @default(now())
-  rating_status_reviwer Boolean      @default(false)
-  rating_status_receiver Boolean      @default(false)
-  review_status_reviewer Boolean      @default(false)
-  review_status_receiver Boolean      @default(false)
-  rating_reviewer        Int?         // Calificación de 1 a 5
-  rating_receiver        Int?         // Calificación de 1 a 5
+  id                     Int            @id @default(autoincrement())
+  message_id             Int            @unique
+  user_id                Int
+  issuer_id              Int
+  receiver_id            Int
+  title                  String
+  description            String?        @db.Text
+  images                 Json?
+  status                 ProposalStatus @default(active)
+  created_at             DateTime       @default(now())
+  updated_at             DateTime       @default(now())
+  rating_status_reviwer  Boolean        @default(false)
+  rating_status_receiver Boolean        @default(false)
+  review_status_reviewer Boolean        @default(false)
+  review_status_receiver Boolean        @default(false)
+  rating_reviewer        Int? // Calificación de 1 a 5
+  rating_receiver        Int? // Calificación de 1 a 5
 
   //////////////////////Precio Total///////////////////////////
-  price_total            Int?    // Precio total en centavos (ej: 150000 = $1500.00)
-  currency               String? @default("MXN") @db.VarChar(3) // Código de moneda (MXN, USD, EUR, etc.)
-  accepts_payment_methods Json?   // Métodos de pago aceptados
+  price_total             Int? // Precio total en centavos (ej: 150000 = $1500.00)
+  currency                String? @default("MXN") @db.VarChar(3) // Código de moneda (MXN, USD, EUR, etc.)
+  accepts_payment_methods Json? // Métodos de pago aceptados
+
+  location_address String? @db.Text
+  location_lat     Float?
+  location_lng     Float?
+  location_note    String? @db.Text
 
   // Relaciones
   message Message @relation(fields: [message_id], references: [id])
   user    User    @relation(fields: [user_id], references: [id])
-  
+
   // Relaciones inversas
   notifications Notification[]
+  workExtraItems WorkExtraItem[]
 }
 
 model Review {
-  id          Int      @id @default(autoincrement())
-  user_id     Int      // Usuario que recibe la reseña
-  user_review_id Int?      // Usuario que da la reseña
-  comment     String?  @db.Text // Comentario opcional
-  job_id      Int?     // ID del trabajo al que se le da la reseña (opcional)
-  created_at  DateTime @default(now())
-  updated_at  DateTime @default(now())
+  id             Int      @id @default(autoincrement())
+  user_id        Int // Usuario que recibe la reseña
+  user_review_id Int? // Usuario que da la reseña
+  comment        String?  @db.Text // Comentario opcional
+  job_id         Int? // ID del trabajo al que se le da la reseña (opcional)
+  created_at     DateTime @default(now())
+  updated_at     DateTime @default(now())
 
   // Relaciones
   user User @relation("ReviewUser", fields: [user_id], references: [id], onDelete: Cascade)
@@ -342,53 +747,562 @@ model Location {
 }
 
 model Reservation {
-  id          Int              @id @default(autoincrement())
-  issuer_id   Int              // Usuario que hace la reservación (cliente)
-  receiver_id Int              // Usuario que recibe la reservación (trabajador)
-  date        DateTime         // Fecha de la reservación
-  start_time  String           @db.VarChar(10) // Hora de inicio (ej: "09:00")
-  end_time    String           @db.VarChar(10)  // Hora de fin (ej: "10:00")
-  status      ReservationStatus @default(pending)
-  notes       String?          @db.Text        // Notas adicionales de la reservación
-  created_at  DateTime         @default(now())
-  updated_at  DateTime         @default(now())
+  id                     Int               @id @default(autoincrement())
+  issuer_id              Int // Usuario que hace la reservación (cliente)
+  receiver_id            Int // Usuario que recibe la reservación (trabajador)
+  personnel_id           Int? // Personal asignado a la cita (opcional)
+  catalog_item_id        Int? // Servicio/producto seleccionado desde catálogo (opcional)
+  /// Snapshot JSON del ítem seleccionado al momento de agendar: { id, name, price, currency, ... }
+  selected_item_snapshot Json?
+  payment_method_type_id Int?
+  /// Moneda de pago para esta cita (ej: MXN, USD).
+  payment_currency       String?           @db.VarChar(8)
+  /// Snapshot JSON de pago (ej: { method_id, method_name, amount, currency, notes }).
+  payment_snapshot       Json?
+  date                   DateTime // Fecha de la reservación
+  start_time             String            @db.VarChar(10) // Hora de inicio (ej: "09:00")
+  end_time               String            @db.VarChar(10) // Hora de fin (ej: "10:00")
+  status                 ReservationStatus @default(pending)
+  service_delivery_mode  String?           @db.VarChar(100) // home | on_site | both (opcional)
+  /// Ubicación elegida al agendar (domicilio): { latitude, longitude, address?, note? }
+  service_location_snapshot Json?
+  notes                  String?           @db.Text // Notas adicionales de la reservación
+  /// Asistencia en vivo: { client?: { action, at, delay_minutes?, note? }, provider?: { ... } }
+  attendance_snapshot    Json?
+  created_at             DateTime          @default(now())
+  updated_at             DateTime          @default(now())
 
   // Relaciones
-  issuer   User @relation("ReservationIssuer", fields: [issuer_id], references: [id], onDelete: Cascade)
-  receiver User @relation("ReservationReceiver", fields: [receiver_id], references: [id], onDelete: Cascade)
+  issuer            User               @relation("ReservationIssuer", fields: [issuer_id], references: [id], onDelete: Cascade)
+  receiver          User               @relation("ReservationReceiver", fields: [receiver_id], references: [id], onDelete: Cascade)
+  personnel         Personnel?         @relation(fields: [personnel_id], references: [id], onDelete: SetNull)
+  catalogItem       CatalogItem?       @relation(fields: [catalog_item_id], references: [id], onDelete: SetNull)
+  paymentMethodType PaymentMethodType? @relation(fields: [payment_method_type_id], references: [id], onDelete: SetNull)
+  sales             Sale[]
+  workExtraItems    WorkExtraItem[]
 
+  @@index([personnel_id])
+  @@index([catalog_item_id])
+  @@index([payment_method_type_id])
   @@map("reservations")
 }
 
+/// Registro de venta (cobro de servicio/producto; puede nacer de una cita o ser venta directa).
+model Sale {
+  id                     Int        @id @default(autoincrement())
+  /// Código legible opcional (folio interno de venta).
+  public_code            String?    @unique @db.VarChar(64)
+  /// Cliente que paga.
+  customer_user_id       Int
+  /// Usuario que registra/cobra (ej. trabajador o cajero).
+  seller_user_id         Int?
+  company_id             Int?
+  branch_id              Int?
+  /// Cita origen, si aplica.
+  reservation_id         Int?
+  status                 SaleStatus @default(draft)
+  currency               String     @default("MXN") @db.VarChar(8)
+  subtotal               Decimal    @default(0) @db.Decimal(12, 2)
+  tax_total              Decimal    @default(0) @db.Decimal(12, 2)
+  discount_total         Decimal    @default(0) @db.Decimal(12, 2)
+  total                  Decimal    @default(0) @db.Decimal(12, 2)
+  payment_method_type_id Int?
+  notes                  String?    @db.Text
+  /// JSON extra (reglas, vendedor, descuentos, etc.).
+  metadata               Json?
+  paid_at                DateTime?
+  cancelled_at           DateTime?
+  created_at             DateTime   @default(now())
+  updated_at             DateTime   @default(now())
+
+  customer          User               @relation("SaleCustomer", fields: [customer_user_id], references: [id], onDelete: Restrict)
+  seller            User?              @relation("SaleSeller", fields: [seller_user_id], references: [id], onDelete: SetNull)
+  company           Company?           @relation(fields: [company_id], references: [id], onDelete: SetNull)
+  branch            CompanyBranch?     @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+  reservation       Reservation?       @relation(fields: [reservation_id], references: [id], onDelete: SetNull)
+  paymentMethodType PaymentMethodType? @relation(fields: [payment_method_type_id], references: [id], onDelete: SetNull)
+  lines             SaleLine[]
+  invoice           Invoice?
+
+  @@index([customer_user_id, status])
+  @@index([seller_user_id, status])
+  @@index([company_id, status])
+  @@index([branch_id, status])
+  @@index([reservation_id])
+  @@index([status, created_at])
+  @@map("sales")
+}
+
+/// Líneas de venta (productos/servicios; snapshot para historial).
+model SaleLine {
+  id              Int              @id @default(autoincrement())
+  sale_id         Int
+  catalog_item_id Int?
+  line_no         Int              @default(1)
+  title           String           @db.VarChar(500)
+  item_type       CatalogItemType?
+  quantity        Decimal          @default(1) @db.Decimal(10, 3)
+  unit_price      Decimal          @db.Decimal(12, 2)
+  line_subtotal   Decimal          @db.Decimal(12, 2)
+  line_total      Decimal          @db.Decimal(12, 2)
+  /// Copia del ítem al momento de la venta.
+  item_snapshot   Json?
+  created_at      DateTime         @default(now())
+  updated_at      DateTime         @default(now())
+
+  sale        Sale         @relation(fields: [sale_id], references: [id], onDelete: Cascade)
+  catalogItem CatalogItem? @relation(fields: [catalog_item_id], references: [id], onDelete: SetNull)
+
+  @@index([sale_id, line_no])
+  @@index([catalog_item_id])
+  @@map("sale_lines")
+}
+
+/// Material, producto o requerimiento extra agregado por el profesional (cita, trabajo o propuesta).
+model WorkExtraItem {
+  id                 Int                  @id @default(autoincrement())
+  source_type        WorkExtraSourceType
+  job_id             Int?
+  reservation_id     Int?
+  proposal_id        Int?
+  title              String               @db.VarChar(255)
+  description        String?              @db.Text
+  unit_price         Decimal              @db.Decimal(12, 2)
+  quantity           Decimal              @default(1) @db.Decimal(10, 3)
+  currency           String               @default("MXN") @db.VarChar(8)
+  photo_url          String?              @db.Text
+  /// Quién compra el material: provider (profesional) o client (cliente lo paga en la venta).
+  purchased_by       WorkExtraPurchaser   @default(client)
+  created_by_user_id Int
+  sort_order         Int                  @default(0)
+  created_at         DateTime             @default(now())
+  updated_at         DateTime             @default(now())
+
+  job         Job?          @relation(fields: [job_id], references: [id], onDelete: Cascade)
+  reservation Reservation?  @relation(fields: [reservation_id], references: [id], onDelete: Cascade)
+  proposal    JobProposal?  @relation(fields: [proposal_id], references: [id], onDelete: Cascade)
+  createdBy   User          @relation("WorkExtraItemCreator", fields: [created_by_user_id], references: [id], onDelete: Restrict)
+
+  @@index([job_id, sort_order])
+  @@index([reservation_id, sort_order])
+  @@index([proposal_id, sort_order])
+  @@index([source_type])
+  @@map("work_extra_items")
+}
+
+/// Factura / comprobante fiscal ligado 1:1 a una venta (emitir anular en API según reglas).
+model Invoice {
+  id                Int                 @id @default(autoincrement())
+  sale_id           Int                 @unique
+  status            InvoiceFiscalStatus @default(draft)
+  series            String?             @db.VarChar(20)
+  folio             String?             @db.VarChar(40)
+  /// UUID o ID fiscal del PAC / SAT, si aplica.
+  external_uuid     String?             @db.VarChar(100)
+  issued_at         DateTime?
+  cancelled_at      DateTime?
+  /// Resumen o payload fiscal (totales, impuestos, sellos) sin sustituir documento oficial en storage.
+  document_snapshot Json?
+  created_at        DateTime            @default(now())
+  updated_at        DateTime            @default(now())
+
+  sale Sale @relation(fields: [sale_id], references: [id], onDelete: Cascade)
+
+  @@index([status, issued_at])
+  @@index([series, folio])
+  @@map("invoices")
+}
+
+model PaymentMethodType {
+  id                Int      @id @default(autoincrement())
+  user_id           Int?
+  company_id        Int?
+  branch_id         Int?
+  code              String   @unique @db.VarChar(120)
+  name              String   @db.VarChar(255)
+  description       String?  @db.Text
+  /// Indica si este tipo de pago se muestra como global para todos.
+  is_global_visible Boolean  @default(false)
+  is_active         Boolean  @default(true)
+  created_at        DateTime @default(now())
+  updated_at        DateTime @default(now())
+
+  user          User?                          @relation(fields: [user_id], references: [id], onDelete: SetNull)
+  company       Company?                       @relation(fields: [company_id], references: [id], onDelete: SetNull)
+  branch        CompanyBranch?                 @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+  reservations  Reservation[]
+  scopeStatuses PaymentMethodTypeScopeStatus[]
+  sales         Sale[]
+
+  @@index([user_id, is_active])
+  @@index([company_id, is_active])
+  @@index([branch_id, is_active])
+  @@map("payment_method_types")
+}
+
+model PaymentMethodTypeScopeStatus {
+  id                     Int      @id @default(autoincrement())
+  payment_method_type_id Int
+  user_id                Int?
+  company_id             Int?
+  branch_id              Int?
+  /// Scope donde aplica el override: user | company | company_branch
+  scope_type             String   @db.VarChar(40)
+  scope_id               Int
+  /// Si este tipo de pago está habilitado en este scope.
+  is_enabled             Boolean  @default(true)
+  created_at             DateTime @default(now())
+  updated_at             DateTime @default(now())
+
+  paymentMethodType PaymentMethodType @relation(fields: [payment_method_type_id], references: [id], onDelete: Cascade)
+  user              User?             @relation("PaymentMethodTypeScopeStatusUser", fields: [user_id], references: [id], onDelete: SetNull)
+  company           Company?          @relation("PaymentMethodTypeScopeStatusCompany", fields: [company_id], references: [id], onDelete: SetNull)
+  branch            CompanyBranch?    @relation("PaymentMethodTypeScopeStatusBranch", fields: [branch_id], references: [id], onDelete: SetNull)
+
+  @@unique([payment_method_type_id, scope_type, scope_id])
+  @@index([scope_type, scope_id, is_enabled])
+  @@index([payment_method_type_id])
+  @@index([user_id, is_enabled])
+  @@index([company_id, is_enabled])
+  @@index([branch_id, is_enabled])
+  @@map("payment_method_type_scope_statuses")
+}
+
+model Personnel {
+  id               Int      @id @default(autoincrement())
+  user_id          Int?
+  company_id       Int?
+  branch_id        Int?
+  full_name        String   @db.VarChar(255)
+  type             String   @db.VarChar(120)
+  role             String?  @db.VarChar(120)
+  phone            String?  @db.VarChar(120)
+  /// Si el empleado puede mostrarse en listados públicos.
+  public_visible   Boolean  @default(false)
+  /// URL o base64 de foto de perfil (mismo criterio que `users.profilePhoto`).
+  profile_photo    String?  @db.Text
+  calendar         Json?
+  calendar_enabled Boolean  @default(false)
+  salary_enabled   Boolean  @default(false)
+  salary           Float?
+  notes            String?  @db.Text
+  is_active        Boolean  @default(true)
+  created_at       DateTime @default(now())
+  updated_at       DateTime @default(now())
+
+  user               User?                  @relation(fields: [user_id], references: [id], onDelete: SetNull)
+  company            Company?               @relation(fields: [company_id], references: [id], onDelete: SetNull)
+  branch             CompanyBranch?         @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+  reservations       Reservation[]
+  transfers          PersonnelTransfer[]
+  serviceAssignments PersonnelCatalogItem[]
+
+  @@index([user_id])
+  @@index([company_id])
+  @@index([branch_id])
+  @@index([public_visible])
+  @@index([salary_enabled])
+  @@index([is_active])
+  @@map("reservation_personnel")
+}
+
+model PersonnelCatalogItem {
+  id              Int      @id @default(autoincrement())
+  personnel_id    Int
+  catalog_item_id Int
+  /// Precio específico para este personal en este servicio/producto (opcional).
+  custom_price    Decimal? @db.Decimal(10, 2)
+  is_active       Boolean  @default(true)
+  created_at      DateTime @default(now())
+  updated_at      DateTime @default(now())
+
+  personnel   Personnel   @relation(fields: [personnel_id], references: [id], onDelete: Cascade)
+  catalogItem CatalogItem @relation(fields: [catalog_item_id], references: [id], onDelete: Cascade)
+
+  @@unique([personnel_id, catalog_item_id])
+  @@index([personnel_id, is_active])
+  @@index([catalog_item_id, is_active])
+  @@map("personnel_catalog_items")
+}
+
+model PersonnelTransfer {
+  id               Int      @id @default(autoincrement())
+  personnel_id     Int
+  from_company_id  Int?
+  from_branch_id   Int?
+  to_company_id    Int?
+  to_branch_id     Int?
+  moved_by_user_id Int?
+  reason           String?  @db.Text
+  created_at       DateTime @default(now())
+
+  personnel   Personnel      @relation(fields: [personnel_id], references: [id], onDelete: Cascade)
+  fromCompany Company?       @relation("PersonnelTransferFromCompany", fields: [from_company_id], references: [id], onDelete: SetNull)
+  toCompany   Company?       @relation("PersonnelTransferToCompany", fields: [to_company_id], references: [id], onDelete: SetNull)
+  fromBranch  CompanyBranch? @relation("PersonnelTransferFromBranch", fields: [from_branch_id], references: [id], onDelete: SetNull)
+  toBranch    CompanyBranch? @relation("PersonnelTransferToBranch", fields: [to_branch_id], references: [id], onDelete: SetNull)
+  movedBy     User?          @relation("PersonnelTransferMovedBy", fields: [moved_by_user_id], references: [id], onDelete: SetNull)
+
+  @@index([personnel_id])
+  @@index([created_at])
+  @@map("personnel_transfers")
+}
+
 model Notification {
-  id          Int             @id @default(autoincrement())
-  user_id     Int             // Usuario que recibe la notificación
-  from_user_id Int?           // ID del usuario que envía/crea la notificación (opcional)
-  type        NotificationType // Tipo de notificación
-  title       String          @db.VarChar(255) // Título de la notificación
-  message     String          @db.Text // Mensaje de la notificación
-  is_read     Boolean         @default(false) // Si la notificación ha sido leída
-  read_at     DateTime?       // Fecha en que se leyó la notificación
-  
+  id           Int              @id @default(autoincrement())
+  user_id      Int // Usuario que recibe la notificación
+  from_user_id Int? // ID del usuario que envía/crea la notificación (opcional)
+  type         NotificationType // Tipo de notificación
+  title        String           @db.VarChar(255) // Título de la notificación
+  message      String           @db.Text // Mensaje de la notificación
+  is_read      Boolean          @default(false) // Si la notificación ha sido leída
+  read_at      DateTime? // Fecha en que se leyó la notificación
+
   // Relaciones opcionales
-  job_id      Int?            // ID del trabajo relacionado (opcional)
-  proposal_id Int?            // ID de la propuesta relacionada (opcional)
-  
+  job_id      Int? // ID del trabajo relacionado (opcional)
+  proposal_id Int? // ID de la propuesta relacionada (opcional)
+
   // Datos adicionales en JSON (para información extra)
-  metadata    Json?           // Datos adicionales de la notificación
-  
-  created_at  DateTime        @default(now())
-  updated_at  DateTime        @default(now())
+  metadata Json? // Datos adicionales de la notificación
+
+  created_at DateTime @default(now())
+  updated_at DateTime @default(now())
 
   // Relaciones
-  user      User         @relation("NotificationReceiver", fields: [user_id], references: [id], onDelete: Cascade)
-  fromUser  User?        @relation("NotificationSender", fields: [from_user_id], references: [id], onDelete: SetNull)
-  job       Job?         @relation(fields: [job_id], references: [id], onDelete: SetNull)
-  proposal  JobProposal? @relation(fields: [proposal_id], references: [id], onDelete: SetNull)
+  user     User         @relation("NotificationReceiver", fields: [user_id], references: [id], onDelete: Cascade)
+  fromUser User?        @relation("NotificationSender", fields: [from_user_id], references: [id], onDelete: SetNull)
+  job      Job?         @relation(fields: [job_id], references: [id], onDelete: SetNull)
+  proposal JobProposal? @relation(fields: [proposal_id], references: [id], onDelete: SetNull)
 
   @@index([user_id])
   @@index([from_user_id])
   @@index([is_read])
   @@index([created_at])
   @@map("notifications")
+}
+
+model CatalogCategory {
+  id          Int      @id @default(autoincrement())
+  /// Catalogo a nivel usuario (opcional).
+  user_id     Int?
+  /// Catalogo a nivel empresa (opcional).
+  company_id  Int?
+  /// Catalogo a nivel sucursal (opcional).
+  branch_id   Int?
+  name        String   @db.VarChar(255)
+  slug        String   @db.VarChar(255)
+  description String?  @db.Text
+  image_url   String?  @db.Text
+  parent_id   Int?
+  level       Int      @default(0)
+  sort_order  Int      @default(0)
+  is_active   Boolean  @default(true)
+  is_global   Boolean  @default(false)
+  created_at  DateTime @default(now())
+  updated_at  DateTime @default(now())
+
+  // NUEVO: Vínculo con ERP Fixora
+  erp_category_id Int?
+  erp_company_id  Int?
+  erp_branch_id   Int?
+  is_erp_synced   Boolean  @default(false)
+  erp_synced_at   DateTime?
+
+  ownerUser    User?              @relation(fields: [user_id], references: [id], onDelete: SetNull)
+  company      Company?           @relation(fields: [company_id], references: [id], onDelete: SetNull)
+  branch       CompanyBranch?     @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+  parent       CatalogCategory?   @relation("CatalogCategoryTree", fields: [parent_id], references: [id], onDelete: SetNull)
+  children     CatalogCategory[]  @relation("CatalogCategoryTree")
+  catalogItems CatalogItem[]
+  promotions   CatalogPromotion[]
+  coupons      CatalogCoupon[]
+
+  @@index([user_id, is_active])
+  @@index([company_id, is_active])
+  @@index([branch_id, is_active])
+  @@index([parent_id])
+  @@index([slug])
+  @@index([erp_category_id])
+  @@index([is_erp_synced])
+  @@map("catalog_categories")
+}
+
+/// Plantilla reutilizable para ítems de catálogo: defaults y esquema de campos extra (JSON extensible).
+model CatalogItemTemplate {
+  id                Int           @id @default(autoincrement())
+  user_id           Int?
+  company_id        Int?
+  branch_id         Int?
+  code              String        @unique @db.VarChar(120)
+  name              String        @db.VarChar(255)
+  description       String?       @db.Text
+  industry          IndustryCode?
+  /// Valores por defecto al crear un ítem desde esta plantilla (JSON libre).
+  default_config    Json?
+  /// Definición de campos extra (JSON Schema, lista de campos, etc.).
+  extensions_schema Json?
+  is_active         Boolean       @default(true)
+  created_at        DateTime      @default(now())
+  updated_at        DateTime      @default(now())
+
+  ownerUser    User?          @relation(fields: [user_id], references: [id], onDelete: SetNull)
+  company      Company?       @relation(fields: [company_id], references: [id], onDelete: SetNull)
+  branch       CompanyBranch? @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+  catalogItems CatalogItem[]
+
+  @@index([user_id, is_active])
+  @@index([company_id, is_active])
+  @@index([branch_id, is_active])
+  @@index([industry])
+  @@map("catalog_item_templates")
+}
+
+model CatalogItem {
+  id                         Int                  @id @default(autoincrement())
+  user_id                    Int
+  /// Catálogo a nivel empresa (opcional). Si null, el ítem es solo del usuario (`user_id`).
+  company_id                 Int?
+  /// Catálogo por sucursal (opcional). Si se usa, conviene que `company_id` coincida con la empresa de esa sucursal (validar en API).
+  branch_id                  Int?
+  /// Plantilla opcional (campos extra / defaults en JSON).
+  catalog_item_template_id   Int?
+  item_type                  CatalogItemType      @default(service)
+  category_id                Int
+  title                      String               @db.VarChar(255)
+  description                String?              @db.Text
+  /// Check para activar/desactivar el uso de duración estimada del servicio.
+  estimated_duration_enabled Boolean              @default(false)
+  /// Duración estimada del servicio en minutos (aproximada).
+  estimated_duration_minutes Int?
+  /// Valores extra del ítem (fusionables con `default_config` de la plantilla en la API).
+  template_data              Json?
+  main_image_url             String?              @db.Text
+  gallery_images             Json?
+  base_price                 Decimal?             @db.Decimal(10, 2)
+  currency                   String               @default("MXN") @db.VarChar(8)
+  has_variable_price         Boolean              @default(false)
+  direct_discount_type       CatalogDiscountType?
+  direct_discount_value      Decimal?             @db.Decimal(10, 2)
+  is_active                  Boolean              @default(true)
+  created_at                 DateTime             @default(now())
+  updated_at                 DateTime             @default(now())
+
+  // NUEVO: Vínculo con ERP Fixora
+  erp_item_id       Int?
+  erp_company_id    Int?
+  erp_branch_id     Int?
+  erp_category_id   Int?
+  is_erp_synced     Boolean  @default(false)
+  erp_synced_at     DateTime?
+
+  user                 User                   @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  company              Company?               @relation(fields: [company_id], references: [id], onDelete: SetNull)
+  branch               CompanyBranch?         @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+  catalogItemTemplate  CatalogItemTemplate?   @relation(fields: [catalog_item_template_id], references: [id], onDelete: SetNull)
+  category             CatalogCategory        @relation(fields: [category_id], references: [id], onDelete: Restrict)
+  promotions           CatalogPromotion[]
+  coupons              CatalogCoupon[]
+  reservations         Reservation[]
+  personnelAssignments PersonnelCatalogItem[]
+  saleLines            SaleLine[]
+
+  @@index([user_id, is_active])
+  @@index([company_id, is_active])
+  @@index([branch_id, is_active])
+  @@index([category_id])
+  @@index([catalog_item_template_id])
+  @@index([erp_item_id])
+  @@index([erp_company_id])
+  @@index([is_erp_synced])
+  @@map("catalog_items")
+}
+
+model CatalogPromotion {
+  id              Int                   @id @default(autoincrement())
+  user_id         Int?
+  company_id      Int?
+  branch_id       Int?
+  name            String                @db.VarChar(255)
+  description     String?               @db.Text
+  scope           CatalogPromotionScope @default(all_catalog)
+  category_id     Int?
+  catalog_item_id Int?
+  discount_type   CatalogDiscountType
+  discount_value  Decimal               @db.Decimal(10, 2)
+  starts_at       DateTime?
+  ends_at         DateTime?
+  is_active       Boolean               @default(true)
+  max_uses        Int?
+  used_count      Int                   @default(0)
+  created_at      DateTime              @default(now())
+  updated_at      DateTime              @default(now())
+
+  owner       User?            @relation("CatalogPromotionOwner", fields: [user_id], references: [id], onDelete: SetNull)
+  company     Company?         @relation(fields: [company_id], references: [id], onDelete: SetNull)
+  branch      CompanyBranch?   @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+  category    CatalogCategory? @relation(fields: [category_id], references: [id], onDelete: SetNull)
+  catalogItem CatalogItem?     @relation(fields: [catalog_item_id], references: [id], onDelete: SetNull)
+  coupons     CatalogCoupon[]
+
+  @@index([user_id, is_active])
+  @@index([company_id, is_active])
+  @@index([branch_id, is_active])
+  @@index([category_id])
+  @@index([catalog_item_id])
+  @@map("catalog_promotions")
+}
+
+model CatalogCoupon {
+  id                Int                 @id @default(autoincrement())
+  user_id           Int?
+  company_id        Int?
+  branch_id         Int?
+  promotion_id      Int?
+  category_id       Int?
+  catalog_item_id   Int?
+  code              String              @unique @db.VarChar(120)
+  description       String?             @db.Text
+  discount_type     CatalogDiscountType
+  discount_value    Decimal             @db.Decimal(10, 2)
+  minimum_amount    Decimal?            @db.Decimal(10, 2)
+  maximum_discount  Decimal?            @db.Decimal(10, 2)
+  starts_at         DateTime?
+  ends_at           DateTime?
+  is_active         Boolean             @default(true)
+  max_uses          Int?
+  used_count        Int                 @default(0)
+  max_uses_per_user Int?
+  created_at        DateTime            @default(now())
+  updated_at        DateTime            @default(now())
+
+  owner       User?                     @relation("CatalogCouponOwner", fields: [user_id], references: [id], onDelete: SetNull)
+  company     Company?                  @relation(fields: [company_id], references: [id], onDelete: SetNull)
+  branch      CompanyBranch?            @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+  promotion   CatalogPromotion?         @relation(fields: [promotion_id], references: [id], onDelete: SetNull)
+  category    CatalogCategory?          @relation(fields: [category_id], references: [id], onDelete: SetNull)
+  catalogItem CatalogItem?              @relation(fields: [catalog_item_id], references: [id], onDelete: SetNull)
+  redemptions CatalogCouponRedemption[]
+
+  @@index([company_id, is_active])
+  @@index([branch_id, is_active])
+  @@index([code])
+  @@index([is_active])
+  @@index([promotion_id])
+  @@map("catalog_coupons")
+}
+
+model CatalogCouponRedemption {
+  id                Int      @id @default(autoincrement())
+  coupon_id         Int
+  user_id           Int
+  reservation_id    Int?
+  amount_discounted Decimal? @db.Decimal(10, 2)
+  created_at        DateTime @default(now())
+
+  coupon CatalogCoupon @relation(fields: [coupon_id], references: [id], onDelete: Cascade)
+  user   User          @relation("CatalogCouponRedeemer", fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@index([coupon_id])
+  @@index([user_id])
+  @@map("catalog_coupon_redemptions")
 }

@@ -1,4 +1,12 @@
-import { IsOptional, IsInt, IsObject, ValidateNested, Min, IsString, IsArray } from 'class-validator';
+import {
+  IsOptional,
+  IsInt,
+  IsObject,
+  ValidateNested,
+  Min,
+  IsString,
+  IsArray,
+} from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class LocationInfoDto {
@@ -20,8 +28,9 @@ export class LocationInfoDto {
 }
 
 export class SearchCustomersPostDto {
+  @IsOptional()
   @IsString({ message: 'El tipo debe ser un string' })
-  type: string;
+  type?: string = 'get-all';
 
   @IsOptional()
   @IsInt({ message: 'El tipo de servicio debe ser un número entero' })
@@ -38,4 +47,10 @@ export class SearchCustomersPostDto {
   @IsInt({ message: 'La página debe ser un número entero' })
   @Min(1, { message: 'La página debe ser mayor a 0' })
   page?: number = 1;
+
+  /** Si se envía, se excluyen empresas del resultado y el usuario con este id. */
+  @IsOptional()
+  @IsInt({ message: 'id_user debe ser un número entero' })
+  @Type(() => Number)
+  id_user?: number;
 }

@@ -10,14 +10,21 @@ export class SupabaseStorageService {
   constructor(private configService: ConfigService) {
     const supabaseUrl = this.configService.get<string>('SUPABASE_URL');
     const supabaseAnonKey = this.configService.get<string>('SUPABASE_ANON_KEY');
-    const supabaseServiceKey = this.configService.get<string>('SUPABASE_SERVICE_ROLE_KEY');
+    const supabaseServiceKey = this.configService.get<string>(
+      'SUPABASE_SERVICE_ROLE_KEY',
+    );
 
     if (!supabaseUrl || !supabaseAnonKey) {
-      throw new Error('SUPABASE_URL y SUPABASE_ANON_KEY deben estar configurados');
+      throw new Error(
+        'SUPABASE_URL y SUPABASE_ANON_KEY deben estar configurados',
+      );
     }
 
     // Usar service key para todas las operaciones de storage
-    this.supabase = createClient(supabaseUrl, supabaseServiceKey || supabaseAnonKey);
+    this.supabase = createClient(
+      supabaseUrl,
+      supabaseServiceKey || supabaseAnonKey,
+    );
     this.serviceKey = supabaseServiceKey;
   }
 
@@ -29,13 +36,15 @@ export class SupabaseStorageService {
   async uploadImageFromBase64(
     base64Data: string,
     fileName: string,
-    bucket: string = 'profile-photos'
+    bucket: string = 'profile-photos',
   ): Promise<string> {
     try {
       // Validar entrada
       if (!base64Data || typeof base64Data !== 'string') {
         throw new Error('Datos base64 inválidos o vacíos');
       }
+
+      base64Data = this.coerceToDataUrlImageBase64(base64Data);
 
       // Validar que sea base64 válido
       if (!this.isValidBase64Image(base64Data)) {
@@ -45,10 +54,10 @@ export class SupabaseStorageService {
       // Extraer el tipo de imagen del base64
       const imageType = this.extractImageType(base64Data);
       const fileExtension = this.getFileExtension(imageType);
-      
+
       // Generar nombre único para el archivo
       const uniqueFileName = `${Date.now()}-${fileName}.${fileExtension}`;
-      
+
       // Convertir base64 a buffer
       let buffer: Buffer;
       try {
@@ -60,20 +69,26 @@ export class SupabaseStorageService {
         this.logger.error('Error al convertir base64 a buffer:', bufferError);
         throw new Error('Error al procesar los datos de la imagen');
       }
-      
+
       // Verificar que el bucket existe primero
       this.logger.log(`Verificando bucket: ${bucket}`);
-      const { data: buckets, error: listError } = await this.supabase.storage.listBuckets();
-      
+      const { data: buckets, error: listError } =
+        await this.supabase.storage.listBuckets();
+
       if (listError) {
         this.logger.error('Error al listar buckets:', listError);
         throw new Error(`Error al verificar buckets: ${listError.message}`);
       }
 
-      const bucketExists = buckets.find(b => b.name === bucket);
+      const bucketExists = buckets.find((b) => b.name === bucket);
       if (!bucketExists) {
-        this.logger.error(`Bucket '${bucket}' no encontrado. Buckets disponibles:`, buckets.map(b => b.name));
-        throw new Error(`El bucket '${bucket}' no existe. Buckets disponibles: ${buckets.map(b => b.name).join(', ')}`);
+        this.logger.error(
+          `Bucket '${bucket}' no encontrado. Buckets disponibles:`,
+          buckets.map((b) => b.name),
+        );
+        throw new Error(
+          `El bucket '${bucket}' no existe. Buckets disponibles: ${buckets.map((b) => b.name).join(', ')}`,
+        );
       }
 
       this.logger.log(`Bucket '${bucket}' encontrado, subiendo imagen...`);
@@ -83,17 +98,22 @@ export class SupabaseStorageService {
         .from(bucket)
         .upload(uniqueFileName, buffer, {
           contentType: `image/${imageType}`,
-          upsert: false
+          upsert: false,
         });
 
       if (error) {
         this.logger.error('Error al subir imagen a Supabase:', error);
-        
+
         // Si el error es que el bucket no existe, dar un mensaje más claro
-        if (error.message.includes('not found') || error.message.includes('does not exist')) {
-          throw new Error(`El bucket '${bucket}' no existe. Por favor, créalo desde el dashboard de Supabase.`);
+        if (
+          error.message.includes('not found') ||
+          error.message.includes('does not exist')
+        ) {
+          throw new Error(
+            `El bucket '${bucket}' no existe. Por favor, créalo desde el dashboard de Supabase.`,
+          );
         }
-        
+
         throw new Error(`Error al subir imagen: ${error.message}`);
       }
 
@@ -112,11 +132,13 @@ export class SupabaseStorageService {
 
       this.logger.log(`Imagen subida exitosamente: ${uniqueFileName}`);
       return urlData.publicUrl;
-
     } catch (error) {
       this.logger.error('Error en uploadImageFromBase64:', error);
       // Re-lanzar el error original si ya tiene un mensaje específico
-      if (error.message && !error.message.includes('Error al procesar y subir la imagen')) {
+      if (
+        error.message &&
+        !error.message.includes('Error al procesar y subir la imagen')
+      ) {
         throw error;
       }
       throw new Error(`Error al procesar y subir la imagen: ${error.message}`);
@@ -129,19 +151,23 @@ export class SupabaseStorageService {
   async uploadMultipleImagesFromBase64(
     base64Images: string[],
     fileNamePrefix: string,
-    bucket: string = 'profile-photos'
+    bucket: string = 'profile-photos',
   ): Promise<string[]> {
     if (!base64Images || base64Images.length === 0) {
       this.logger.log('No hay imágenes para subir');
       return [];
     }
 
-    // Validar que todas las imágenes son base64 válidas antes de procesar
+    // Separar URLs de imágenes base64
+    const existingUrls: string[] = [];
     const validImages: string[] = [];
     const invalidImages: number[] = [];
-    
+
     base64Images.forEach((base64, index) => {
-      if (this.isValidBase64Image(base64)) {
+      // Si es una URL, guardarla directamente
+      if (base64.startsWith('http://') || base64.startsWith('https://')) {
+        existingUrls.push(base64);
+      } else if (this.isValidBase64Image(base64)) {
         validImages.push(base64);
       } else {
         invalidImages.push(index);
@@ -150,109 +176,268 @@ export class SupabaseStorageService {
     });
 
     if (invalidImages.length > 0) {
-      this.logger.warn(`${invalidImages.length} imágenes tienen formato inválido y serán omitidas`);
+      this.logger.warn(
+        `${invalidImages.length} imágenes tienen formato inválido y serán omitidas`,
+      );
     }
 
-    if (validImages.length === 0) {
+    // Si solo hay URLs, retornarlas directamente
+    if (validImages.length === 0 && existingUrls.length > 0) {
+      return existingUrls;
+    }
+
+    if (validImages.length === 0 && existingUrls.length === 0) {
       throw new Error('No hay imágenes válidas para subir');
     }
 
     // Verificar que el bucket existe primero
     try {
-      const { data: buckets, error: listError } = await this.supabase.storage.listBuckets();
-      
+      const { data: buckets, error: listError } =
+        await this.supabase.storage.listBuckets();
+
       if (listError) {
         this.logger.error('Error al listar buckets:', listError);
         throw new Error(`Error al verificar buckets: ${listError.message}`);
       }
 
-      const bucketExists = buckets.find(b => b.name === bucket);
+      const bucketExists = buckets.find((b) => b.name === bucket);
       if (!bucketExists) {
-        this.logger.error(`Bucket '${bucket}' no encontrado. Buckets disponibles:`, buckets.map(b => b.name));
-        throw new Error(`El bucket '${bucket}' no existe. Buckets disponibles: ${buckets.map(b => b.name).join(', ')}`);
+        this.logger.error(
+          `Bucket '${bucket}' no encontrado. Buckets disponibles:`,
+          buckets.map((b) => b.name),
+        );
+        throw new Error(
+          `El bucket '${bucket}' no existe. Buckets disponibles: ${buckets.map((b) => b.name).join(', ')}`,
+        );
       }
 
-      this.logger.log(`Bucket '${bucket}' encontrado, subiendo ${validImages.length} imágenes válidas...`);
+      this.logger.log(
+        `Bucket '${bucket}' encontrado, subiendo ${validImages.length} imágenes válidas...`,
+      );
     } catch (error) {
       this.logger.error('Error verificando bucket:', error);
       throw error;
     }
 
     // Procesar imágenes con mejor manejo de errores
-    const uploadResults: Array<{ success: boolean; url?: string; error?: string; index: number }> = [];
-    
+    const uploadResults: Array<{
+      success: boolean;
+      url?: string;
+      error?: string;
+      index: number;
+    }> = [];
+
     for (let i = 0; i < validImages.length; i++) {
       try {
         this.logger.log(`Subiendo imagen ${i + 1}/${validImages.length}...`);
-        const url = await this.uploadImageFromBase64(validImages[i], `${fileNamePrefix}-${i}`, bucket);
+        const url = await this.uploadImageFromBase64(
+          validImages[i],
+          `${fileNamePrefix}-${i}`,
+          bucket,
+        );
         uploadResults.push({ success: true, url, index: i });
         this.logger.log(`Imagen ${i + 1} subida exitosamente`);
       } catch (error) {
         this.logger.error(`Error subiendo imagen ${i + 1}:`, error);
-        uploadResults.push({ 
-          success: false, 
-          error: error.message || 'Error desconocido', 
-          index: i 
+        uploadResults.push({
+          success: false,
+          error: error.message || 'Error desconocido',
+          index: i,
         });
       }
     }
 
     // Separar resultados exitosos y fallidos
-    const successfulUploads = uploadResults.filter(result => result.success);
-    const failedUploads = uploadResults.filter(result => !result.success);
+    const successfulUploads = uploadResults.filter((result) => result.success);
+    const failedUploads = uploadResults.filter((result) => !result.success);
 
     if (successfulUploads.length === 0) {
       throw new Error('No se pudo subir ninguna imagen');
     }
 
     if (failedUploads.length > 0) {
-      this.logger.warn(`${failedUploads.length} imágenes fallaron al subir:`, 
-        failedUploads.map(f => `Imagen ${f.index + 1}: ${f.error}`));
+      this.logger.warn(
+        `${failedUploads.length} imágenes fallaron al subir:`,
+        failedUploads.map((f) => `Imagen ${f.index + 1}: ${f.error}`),
+      );
     }
 
-    const urls = successfulUploads.map(result => result.url!);
-    this.logger.log(`${urls.length} imágenes subidas exitosamente de ${validImages.length} intentadas`);
-    
-    return urls;
+    const uploadedUrls = successfulUploads.map((result) => result.url!);
+    this.logger.log(
+      `${uploadedUrls.length} imágenes subidas exitosamente de ${validImages.length} intentadas`,
+    );
+
+    // Combinar URLs existentes con URLs subidas
+    const allUrls = [...existingUrls, ...uploadedUrls];
+    return allUrls;
   }
 
   /**
    * Sube foto de perfil específicamente
    */
-  async uploadProfilePhoto(base64Data: string, userId: number): Promise<string> {
-    return this.uploadImageFromBase64(base64Data, `profile-${userId}`, 'profile-photos');
+  async uploadProfilePhoto(
+    base64Data: string,
+    userId: number,
+  ): Promise<string> {
+    if (base64Data.startsWith('http://') || base64Data.startsWith('https://')) {
+      return base64Data;
+    }
+    return this.uploadImageFromBase64(
+      base64Data,
+      `profile-${userId}`,
+      'profile-photos',
+    );
   }
 
   /**
    * Sube imagen de fondo específicamente
    */
-  async uploadBackgroundImage(base64Data: string, userId: number): Promise<string> {
-    return this.uploadImageFromBase64(base64Data, `background-${userId}`, 'profile-photos'); // Usar el mismo bucket por ahora
+  async uploadBackgroundImage(
+    base64Data: string,
+    userId: number,
+  ): Promise<string> {
+    if (base64Data.startsWith('http://') || base64Data.startsWith('https://')) {
+      return base64Data;
+    }
+    return this.uploadImageFromBase64(
+      base64Data,
+      `background-${userId}`,
+      'profile-photos',
+    ); // Usar el mismo bucket por ahora
+  }
+
+  /**
+   * Sube foto de perfil de empresa específicamente
+   */
+  async uploadCompanyPhoto(
+    base64Data: string,
+    companyId: number,
+  ): Promise<string> {
+    if (base64Data.startsWith('http://') || base64Data.startsWith('https://')) {
+      return base64Data;
+    }
+    await this.ensureBucketExists('company-photos');
+    return this.uploadImageFromBase64(
+      base64Data,
+      `company-${companyId}`,
+      'company-photos',
+    );
+  }
+
+  /**
+   * Sube foto de perfil de sucursal específicamente
+   */
+  async uploadBranchPhoto(
+    base64Data: string,
+    branchId: number,
+  ): Promise<string> {
+    if (base64Data.startsWith('http://') || base64Data.startsWith('https://')) {
+      return base64Data;
+    }
+    await this.ensureBucketExists('branch-photos');
+    return this.uploadImageFromBase64(
+      base64Data,
+      `branch-${branchId}`,
+      'branch-photos',
+    );
   }
 
   /**
    * Sube fotos de trabajo específicamente
    */
-  async uploadWorkPhotos(base64Images: string[], userId: number): Promise<string[]> {
-    return this.uploadMultipleImagesFromBase64(base64Images, `work-${userId}`, 'profile-photos'); // Usar el mismo bucket por ahora
+  async uploadWorkPhotos(
+    base64Images: string[],
+    userId: number,
+  ): Promise<string[]> {
+    return this.uploadMultipleImagesFromBase64(
+      base64Images,
+      `work-${userId}`,
+      'profile-photos',
+    ); // Usar el mismo bucket por ahora
   }
 
   /**
    * Sube imágenes de propuesta de trabajo específicamente
    */
-  async uploadProposalImages(base64Images: string[], proposalId: number): Promise<string[]> {
+  async uploadProposalImages(
+    base64Images: string[],
+    proposalId: number,
+  ): Promise<string[]> {
     // Asegurar que el bucket job-proposals existe
     await this.ensureBucketExists('job-proposals');
-    return this.uploadMultipleImagesFromBase64(base64Images, `proposal-${proposalId}`, 'job-proposals');
+    return this.uploadMultipleImagesFromBase64(
+      base64Images,
+      `proposal-${proposalId}`,
+      'job-proposals',
+    );
   }
 
   /**
    * Sube una imagen de propuesta de trabajo específicamente
    */
-  async uploadProposalImage(base64Data: string, proposalId: number, imageIndex: number = 0): Promise<string> {
+  async uploadProposalImage(
+    base64Data: string,
+    proposalId: number,
+    imageIndex: number = 0,
+  ): Promise<string> {
+    if (base64Data.startsWith('http://') || base64Data.startsWith('https://')) {
+      return base64Data;
+    }
     // Asegurar que el bucket job-proposals existe
     await this.ensureBucketExists('job-proposals');
-    return this.uploadImageFromBase64(base64Data, `proposal-${proposalId}-${imageIndex}`, 'job-proposals');
+    return this.uploadImageFromBase64(
+      base64Data,
+      `proposal-${proposalId}-${imageIndex}`,
+      'job-proposals',
+    );
+  }
+
+  /** Imagen principal de un ítem de catálogo (mismo flujo base64 que foto de perfil). */
+  async uploadCatalogItemMainImage(
+    base64Data: string,
+    fileNamePrefix: string,
+  ): Promise<string> {
+    if (base64Data.startsWith('http://') || base64Data.startsWith('https://')) {
+      return base64Data;
+    }
+    await this.ensureBucketExists('catalog-item-images');
+    return this.uploadImageFromBase64(
+      base64Data,
+      fileNamePrefix,
+      'catalog-item-images',
+    );
+  }
+
+  /** Galería de ítem de catálogo (varias base64). */
+  async uploadCatalogItemGalleryImages(
+    base64Images: string[],
+    fileNamePrefix: string,
+  ): Promise<string[]> {
+    if (!base64Images?.length) {
+      return [];
+    }
+    await this.ensureBucketExists('catalog-item-images');
+    return this.uploadMultipleImagesFromBase64(
+      base64Images,
+      fileNamePrefix,
+      'catalog-item-images',
+    );
+  }
+
+  /** Foto de material / requerimiento extra (cita, trabajo, propuesta). */
+  async uploadWorkExtraItemPhoto(
+    base64Data: string,
+    fileNamePrefix: string,
+  ): Promise<string> {
+    if (base64Data.startsWith('http://') || base64Data.startsWith('https://')) {
+      return base64Data;
+    }
+    await this.ensureBucketExists('work-extra-images');
+    return this.uploadImageFromBase64(
+      base64Data,
+      fileNamePrefix,
+      'work-extra-images',
+    );
   }
 
   /**
@@ -260,14 +445,15 @@ export class SupabaseStorageService {
    */
   async ensureBucketExists(bucketName: string): Promise<void> {
     try {
-      const { data: buckets, error: listError } = await this.supabase.storage.listBuckets();
-      
+      const { data: buckets, error: listError } =
+        await this.supabase.storage.listBuckets();
+
       if (listError) {
         this.logger.error('Error al listar buckets:', listError);
         throw new Error(`Error al verificar buckets: ${listError.message}`);
       }
 
-      const bucketExists = buckets.find(b => b.name === bucketName);
+      const bucketExists = buckets.find((b) => b.name === bucketName);
       if (bucketExists) {
         this.logger.log(`Bucket '${bucketName}' ya existe`);
         return;
@@ -275,19 +461,26 @@ export class SupabaseStorageService {
 
       // Crear el bucket si no existe
       this.logger.log(`Creando bucket '${bucketName}'...`);
-      const bucketData = await this.createBucketWithServiceKey(bucketName, true);
+      const bucketData = await this.createBucketWithServiceKey(
+        bucketName,
+        true,
+      );
       this.logger.log(`Bucket '${bucketName}' creado exitosamente`);
-      
     } catch (error) {
       this.logger.error(`Error asegurando bucket '${bucketName}':`, error);
-      throw new Error(`Error al crear bucket '${bucketName}': ${error.message}`);
+      throw new Error(
+        `Error al crear bucket '${bucketName}': ${error.message}`,
+      );
     }
   }
 
   /**
    * Elimina una imagen de Supabase Storage
    */
-  async deleteImage(filePath: string, bucket: string = 'user-images'): Promise<boolean> {
+  async deleteImage(
+    filePath: string,
+    bucket: string = 'user-images',
+  ): Promise<boolean> {
     try {
       const { error } = await this.supabase.storage
         .from(bucket)
@@ -316,7 +509,7 @@ export class SupabaseStorageService {
       }
 
       // Extraer nombres de archivo de las URLs
-      const filePaths = imageUrls.map(url => {
+      const filePaths = imageUrls.map((url) => {
         const urlParts = url.split('/');
         return urlParts[urlParts.length - 1];
       });
@@ -339,6 +532,34 @@ export class SupabaseStorageService {
   }
 
   /**
+   * Acepta `data:image/...;base64,...` o base64 crudo (PNG/JPEG/GIF/WebP) y devuelve data-URL.
+   */
+  private coerceToDataUrlImageBase64(raw: string): string {
+    const trimmed = raw.trim();
+    if (/^data:image\/(jpeg|jpg|png|gif|webp);base64,/i.test(trimmed)) {
+      return trimmed;
+    }
+    const compact = trimmed.replace(/\s+/g, '');
+    if (compact.startsWith('iVBORw0KGgo')) {
+      return `data:image/png;base64,${compact}`;
+    }
+    if (compact.startsWith('/9j/')) {
+      return `data:image/jpeg;base64,${compact}`;
+    }
+    if (compact.startsWith('R0lGOD')) {
+      return `data:image/gif;base64,${compact}`;
+    }
+    if (compact.startsWith('UklGR')) {
+      return `data:image/webp;base64,${compact}`;
+    }
+    // Fallback: si no coincide con ningún patrón conocido, asumir PNG
+    this.logger.warn(
+      `No se pudo detectar el tipo de imagen (primeros caracteres: ${compact.substring(0, 20)}), usando PNG como fallback`,
+    );
+    return `data:image/png;base64,${compact}`;
+  }
+
+  /**
    * Valida si el string es un base64 de imagen válido
    */
   private isValidBase64Image(base64: string): boolean {
@@ -356,7 +577,7 @@ export class SupabaseStorageService {
 
       // Extraer solo la parte base64 (sin el prefijo data:image/...;base64,)
       const base64Data = base64.replace(/^data:image\/[a-z]+;base64,/, '');
-      
+
       // Verificar que la parte base64 no esté vacía
       if (!base64Data || base64Data.length === 0) {
         return false;
@@ -398,11 +619,11 @@ export class SupabaseStorageService {
    */
   private getFileExtension(imageType: string): string {
     const extensions: { [key: string]: string } = {
-      'jpeg': 'jpg',
-      'jpg': 'jpg',
-      'png': 'png',
-      'gif': 'gif',
-      'webp': 'webp'
+      jpeg: 'jpg',
+      jpg: 'jpg',
+      png: 'png',
+      gif: 'gif',
+      webp: 'webp',
     };
     return extensions[imageType.toLowerCase()] || 'jpg';
   }
@@ -429,61 +650,75 @@ export class SupabaseStorageService {
   /**
    * Crea un nuevo bucket en Supabase Storage
    */
-  async createBucket(bucketName: string, isPublic: boolean = true): Promise<any> {
+  async createBucket(
+    bucketName: string,
+    isPublic: boolean = true,
+  ): Promise<any> {
     try {
       // Nota: La creación de buckets requiere permisos de administrador
       // Este método puede necesitar ser implementado usando la API REST de Supabase
       // Por ahora, retornamos un mensaje informativo
-      
-      this.logger.log(`Intentando crear bucket: ${bucketName} (público: ${isPublic})`);
-      
+
+      this.logger.log(
+        `Intentando crear bucket: ${bucketName} (público: ${isPublic})`,
+      );
+
       // Verificar si el bucket ya existe
-      const { data: buckets, error: listError } = await this.supabase.storage.listBuckets();
-      
+      const { data: buckets, error: listError } =
+        await this.supabase.storage.listBuckets();
+
       if (listError) {
-        throw new Error(`Error al verificar buckets existentes: ${listError.message}`);
+        throw new Error(
+          `Error al verificar buckets existentes: ${listError.message}`,
+        );
       }
 
-      const existingBucket = buckets.find(bucket => bucket.name === bucketName);
+      const existingBucket = buckets.find(
+        (bucket) => bucket.name === bucketName,
+      );
       if (existingBucket) {
         this.logger.log(`Bucket ${bucketName} ya existe`);
         return {
           name: bucketName,
           id: existingBucket.id,
           public: existingBucket.public,
-          created_at: existingBucket.created_at
+          created_at: existingBucket.created_at,
         };
       }
 
       // Crear el bucket usando la API REST de Supabase
       const supabaseUrl = this.configService.get<string>('SUPABASE_URL');
       const supabaseKey = this.configService.get<string>('SUPABASE_ANON_KEY');
-      
+
       if (!supabaseUrl || !supabaseKey) {
-        throw new Error('SUPABASE_URL y SUPABASE_ANON_KEY deben estar configurados');
+        throw new Error(
+          'SUPABASE_URL y SUPABASE_ANON_KEY deben estar configurados',
+        );
       }
 
       const response = await fetch(`${supabaseUrl}/storage/v1/bucket`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${supabaseKey}`,
+          Authorization: `Bearer ${supabaseKey}`,
           'Content-Type': 'application/json',
-          'apikey': supabaseKey
+          apikey: supabaseKey,
         },
         body: JSON.stringify({
           name: bucketName,
-          public: isPublic
-        })
+          public: isPublic,
+        }),
       });
 
       if (!response.ok) {
         const errorData = await response.json();
-        throw new Error(`Error al crear bucket: ${errorData.message || response.statusText}`);
+        throw new Error(
+          `Error al crear bucket: ${errorData.message || response.statusText}`,
+        );
       }
 
       const bucketData = await response.json();
       this.logger.log(`Bucket ${bucketName} creado exitosamente`);
-      
+
       return bucketData;
     } catch (error) {
       this.logger.error('Error en createBucket:', error);
@@ -496,8 +731,9 @@ export class SupabaseStorageService {
    */
   async listBuckets(): Promise<any[]> {
     try {
-      const { data: buckets, error } = await this.supabase.storage.listBuckets();
-      
+      const { data: buckets, error } =
+        await this.supabase.storage.listBuckets();
+
       if (error) {
         throw new Error(`Error al listar buckets: ${error.message}`);
       }
@@ -513,7 +749,10 @@ export class SupabaseStorageService {
   /**
    * Crea un bucket usando la service key
    */
-  async createBucketWithServiceKey(bucketName: string, isPublic: boolean = true): Promise<any> {
+  async createBucketWithServiceKey(
+    bucketName: string,
+    isPublic: boolean = true,
+  ): Promise<any> {
     try {
       if (!this.serviceKey) {
         throw new Error('SUPABASE_SERVICE_ROLE_KEY no está configurada');
@@ -528,19 +767,21 @@ export class SupabaseStorageService {
       const response = await fetch(`${supabaseUrl}/storage/v1/bucket`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${this.serviceKey}`,
+          Authorization: `Bearer ${this.serviceKey}`,
           'Content-Type': 'application/json',
-          'apikey': this.serviceKey
+          apikey: this.serviceKey,
         } as HeadersInit,
         body: JSON.stringify({
           name: bucketName,
-          public: isPublic
-        })
+          public: isPublic,
+        }),
       });
 
       if (!response.ok) {
         const errorData = await response.json();
-        throw new Error(`Error al crear bucket: ${errorData.message || response.statusText}`);
+        throw new Error(
+          `Error al crear bucket: ${errorData.message || response.statusText}`,
+        );
       }
 
       const bucketData = await response.json();

@@ -1,4 +1,13 @@
-import { IsInt, IsString, IsOptional, Min, Max, IsNotEmpty, IsObject, ValidateIf } from 'class-validator';
+import {
+  IsInt,
+  IsString,
+  IsOptional,
+  Min,
+  Max,
+  IsNotEmpty,
+  IsObject,
+  ValidateIf,
+} from 'class-validator';
 
 export class CreateReviewUserDto {
   @ValidateIf((o) => o.proposalId !== undefined)
@@ -21,7 +30,9 @@ export class CreateReviewUserDto {
   @IsOptional()
   receiver_id?: number; // Usuario que recibe la reseña (opcional)
 
-  @ValidateIf((o) => o.user_review_id !== undefined && o.user_review_id !== null)
+  @ValidateIf(
+    (o) => o.user_review_id !== undefined && o.user_review_id !== null,
+  )
   @IsInt()
   @IsOptional()
   user_review_id?: number; // Usuario que está siendo calificado

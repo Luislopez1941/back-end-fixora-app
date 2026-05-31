@@ -1,5 +1,18 @@
-import { Controller, Get, Post, Body, Query, ValidationPipe } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBody, ApiQuery } from '@nestjs/swagger';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Query,
+  ValidationPipe,
+} from '@nestjs/common';
+import {
+  ApiTags,
+  ApiOperation,
+  ApiResponse,
+  ApiBody,
+  ApiQuery,
+} from '@nestjs/swagger';
 import { SearchService, SearchFilters, SearchResult } from './search.service';
 
 @ApiTags('Búsqueda')
@@ -8,11 +21,11 @@ export class SearchController {
   constructor(private readonly searchService: SearchService) {}
 
   @Post('professionals')
-  @ApiOperation({ 
-    summary: 'Buscar profesionales', 
-    description: 'Busca profesionales por ubicación, categoría y otros filtros' 
+  @ApiOperation({
+    summary: 'Buscar profesionales',
+    description: 'Busca profesionales por ubicación, categoría y otros filtros',
   })
-  @ApiBody({ 
+  @ApiBody({
     description: 'Filtros de búsqueda',
     schema: {
       type: 'object',
@@ -26,26 +39,26 @@ export class SearchController {
               type: 'object',
               properties: {
                 lat: { type: 'number', example: 19.4326 },
-                lng: { type: 'number', example: -99.1332 }
-              }
+                lng: { type: 'number', example: -99.1332 },
+              },
             },
-            radius: { type: 'number', example: 10 }
-          }
+            radius: { type: 'number', example: 10 },
+          },
         },
         category: { type: 'string', example: 'plomería' },
         price_range: {
           type: 'object',
           properties: {
             min: { type: 'number', example: 100 },
-            max: { type: 'number', example: 500 }
-          }
+            max: { type: 'number', example: 500 },
+          },
         },
-        rating: { type: 'number', example: 4.0 }
-      }
-    }
+        rating: { type: 'number', example: 4.0 },
+      },
+    },
   })
-  @ApiResponse({ 
-    status: 200, 
+  @ApiResponse({
+    status: 200,
     description: 'Lista de profesionales encontrados',
     schema: {
       type: 'object',
@@ -68,37 +81,53 @@ export class SearchController {
                     type: 'object',
                     properties: {
                       lat: { type: 'number' },
-                      lng: { type: 'number' }
-                    }
+                      lng: { type: 'number' },
+                    },
                   },
-                  place_id: { type: 'string' }
-                }
+                  place_id: { type: 'string' },
+                },
               },
               distance: { type: 'number' },
-              rating: { type: 'number' }
-            }
-          }
+              rating: { type: 'number' },
+            },
+          },
         },
         total: { type: 'number' },
         search_center: { type: 'object' },
-        search_radius: { type: 'number' }
-      }
-    }
+        search_radius: { type: 'number' },
+      },
+    },
   })
-  async searchProfessionals(@Body(ValidationPipe) filters: SearchFilters): Promise<SearchResult> {
+  async searchProfessionals(
+    @Body(ValidationPipe) filters: SearchFilters,
+  ): Promise<SearchResult> {
     return this.searchService.searchProfessionals(filters);
   }
 
   @Get('locations/suggestions')
-  @ApiOperation({ 
-    summary: 'Obtener sugerencias de ubicación', 
-    description: 'Obtiene sugerencias de autocompletado para ubicaciones' 
+  @ApiOperation({
+    summary: 'Obtener sugerencias de ubicación',
+    description: 'Obtiene sugerencias de autocompletado para ubicaciones',
   })
-  @ApiQuery({ name: 'input', description: 'Texto de búsqueda', example: 'Ciudad de México' })
-  @ApiQuery({ name: 'lat', required: false, description: 'Latitud del usuario', example: 19.4326 })
-  @ApiQuery({ name: 'lng', required: false, description: 'Longitud del usuario', example: -99.1332 })
-  @ApiResponse({ 
-    status: 200, 
+  @ApiQuery({
+    name: 'input',
+    description: 'Texto de búsqueda',
+    example: 'Ciudad de México',
+  })
+  @ApiQuery({
+    name: 'lat',
+    required: false,
+    description: 'Latitud del usuario',
+    example: 19.4326,
+  })
+  @ApiQuery({
+    name: 'lng',
+    required: false,
+    description: 'Longitud del usuario',
+    example: -99.1332,
+  })
+  @ApiResponse({
+    status: 200,
     description: 'Lista de sugerencias de ubicación',
     schema: {
       type: 'array',
@@ -111,12 +140,12 @@ export class SearchController {
             type: 'object',
             properties: {
               main_text: { type: 'string' },
-              secondary_text: { type: 'string' }
-            }
-          }
-        }
-      }
-    }
+              secondary_text: { type: 'string' },
+            },
+          },
+        },
+      },
+    },
   })
   async getLocationSuggestions(
     @Query('input') input: string,
@@ -128,17 +157,17 @@ export class SearchController {
   }
 
   @Get('categories')
-  @ApiOperation({ 
-    summary: 'Obtener categorías de servicios', 
-    description: 'Obtiene todas las categorías de servicios disponibles' 
+  @ApiOperation({
+    summary: 'Obtener categorías de servicios',
+    description: 'Obtiene todas las categorías de servicios disponibles',
   })
-  @ApiResponse({ 
-    status: 200, 
+  @ApiResponse({
+    status: 200,
     description: 'Lista de categorías',
     schema: {
       type: 'array',
-      items: { type: 'string' }
-    }
+      items: { type: 'string' },
+    },
   })
   async getServiceCategories() {
     return this.searchService.getServiceCategories();

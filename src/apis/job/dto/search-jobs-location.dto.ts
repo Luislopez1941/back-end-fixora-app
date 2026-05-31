@@ -1,4 +1,13 @@
-import { IsOptional, IsString, IsNumber, IsObject, ValidateNested, Min, Max, IsArray } from 'class-validator';
+import {
+  IsOptional,
+  IsString,
+  IsNumber,
+  IsObject,
+  ValidateNested,
+  Min,
+  Max,
+  IsArray,
+} from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class LocationSearchDto {

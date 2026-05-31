@@ -4,9 +4,10 @@ import { JobProposalController } from './job-proposal.controller';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { StorageModule } from '../storage/storage.module';
 import { NotificationModule } from '../notification/notification.module';
+import { GoogleMapsModule } from '../google-maps/google-maps.module';
 
 @Module({
-  imports: [PrismaModule, StorageModule, NotificationModule],
+  imports: [PrismaModule, StorageModule, NotificationModule, GoogleMapsModule],
   controllers: [JobProposalController],
   providers: [JobProposalService],
   exports: [JobProposalService],

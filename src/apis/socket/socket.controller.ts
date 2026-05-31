@@ -27,10 +27,12 @@ export class SocketController {
       data.event,
       data.message,
     );
-    
+
     return {
       success: result,
-      message: result ? 'Message sent successfully' : 'User not found or not connected',
+      message: result
+        ? 'Message sent successfully'
+        : 'User not found or not connected',
     };
   }
 
@@ -40,7 +42,7 @@ export class SocketController {
     @Body() data: { event: string; message: any },
   ) {
     await this.socketGateway.sendToRoom(room, data.event, data.message);
-    
+
     return {
       success: true,
       message: 'Message sent to room successfully',
@@ -50,7 +52,7 @@ export class SocketController {
   @Post('broadcast')
   async broadcast(@Body() data: { event: string; message: any }) {
     await this.socketGateway.broadcast(data.event, data.message);
-    
+
     return {
       success: true,
       message: 'Broadcast sent successfully',
@@ -78,7 +80,10 @@ export class SocketController {
 
   @Post('mark-message-read')
   async markMessageRead(@Body() data: { chatId: string; userId: string }) {
-    const result = await this.socketService.markMessageAsRead(parseInt(data.chatId), parseInt(data.userId));
+    const result = await this.socketService.markMessageAsRead(
+      parseInt(data.chatId),
+      parseInt(data.userId),
+    );
     return {
       success: true,
       data: result,
@@ -90,7 +95,10 @@ export class SocketController {
     @Param('chatId') chatId: string,
     @Param('userId') userId: string,
   ) {
-    const result = await this.socketService.getMessagesParticipant(chatId, userId);
+    const result = await this.socketService.getMessagesParticipant(
+      chatId,
+      userId,
+    );
     return {
       success: true,
       data: result,
@@ -100,10 +108,10 @@ export class SocketController {
   @Post('send-message')
   async sendMessage(@Body() messageData: any) {
     const result = await this.socketService.sendNewMessage(messageData);
-    
+
     // También enviar via Socket.IO
     await this.socketGateway.broadcast('newMessage', result);
-    
+
     return {
       success: true,
       data: result,

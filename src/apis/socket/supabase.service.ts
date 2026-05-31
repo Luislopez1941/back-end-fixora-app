@@ -37,8 +37,11 @@ export class SupabaseService {
         };
       } catch (jwtError) {
         // Si falla, intentar con Supabase
-        const { data: { user }, error } = await this.supabase.auth.getUser(token);
-        
+        const {
+          data: { user },
+          error,
+        } = await this.supabase.auth.getUser(token);
+
         if (error) {
           throw new Error('Invalid token');
         }
@@ -53,7 +56,11 @@ export class SupabaseService {
   async subscribeToChannel(channel: string, callback: (payload: any) => void) {
     const subscription = this.supabase
       .channel(channel)
-      .on('postgres_changes', { event: '*', schema: 'public', table: '*' }, callback)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: '*' },
+        callback,
+      )
       .subscribe();
 
     return subscription;

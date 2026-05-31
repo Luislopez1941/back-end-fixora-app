@@ -1,4 +1,12 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Patch,
+  Param,
+  Delete,
+} from '@nestjs/common';
 import { ReviewUserService } from './review-user.service';
 import { CreateReviewUserDto } from './dto/create-review-user.dto';
 import { UpdateReviewUserDto } from './dto/update-review-user.dto';
@@ -33,7 +41,10 @@ export class ReviewUserController {
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() updateReviewUserDto: UpdateReviewUserDto) {
+  update(
+    @Param('id') id: string,
+    @Body() updateReviewUserDto: UpdateReviewUserDto,
+  ) {
     return this.reviewUserService.update(+id, updateReviewUserDto);
   }
 

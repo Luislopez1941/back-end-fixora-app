@@ -17,6 +17,19 @@ import { ReviewUserModule } from './apis/review-user/review-user.module';
 import { JobModule } from './apis/job/job.module';
 import { ReservationModule } from './apis/reservation/reservation.module';
 import { NotificationModule } from './apis/notification/notification.module';
+import { IndustryTemplateModule } from './apis/industry-template/industry-template.module';
+import { CatalogCategoryModule } from './apis/catalog-category/catalog-category.module';
+import { CompanyModule } from './apis/company/company.module';
+import { CompanyBranchModule } from './apis/company-branch/company-branch.module';
+import { CatalogItemModule } from './apis/catalog-item/catalog-item.module';
+import { PersonnelModule } from './apis/personnel/personnel.module';
+import { PaymentMethodTypeModule } from './apis/payment-method-type/payment-method-type.module';
+import { DasboardModule } from './apis/dasboard/dasboard.module';
+import { SaleModule } from './apis/sale/sale.module';
+import { DashboardModule } from './apis/fixora-worker/dashboard/dashboard.module';
+import { IncomeModule } from './apis/fixora-worker/income/income.module';
+import { WorkExtraItemModule } from './apis/work-extra-item/work-extra-item.module';
+import { ErpIntegrationModule } from './apis/erp-integration/erp-integration.module';
 
 @Module({
   imports: [
@@ -24,9 +37,9 @@ import { NotificationModule } from './apis/notification/notification.module';
       isGlobal: true,
     }),
     PrismaModule,
-    AuthModule, 
-    UserModule, 
-    ProfessionModule, 
+    AuthModule,
+    UserModule,
+    ProfessionModule,
     MessagesModule,
     GoogleMapsModule,
     SearchModule,
@@ -37,7 +50,20 @@ import { NotificationModule } from './apis/notification/notification.module';
     ReviewUserModule,
     JobModule,
     ReservationModule,
-    NotificationModule
+    NotificationModule,
+    IndustryTemplateModule,
+    CatalogCategoryModule,
+    CompanyModule,
+    CompanyBranchModule,
+    CatalogItemModule,
+    PersonnelModule,
+    PaymentMethodTypeModule,
+    DasboardModule,
+    SaleModule,
+    DashboardModule,
+    IncomeModule,
+    WorkExtraItemModule,
+    ErpIntegrationModule,
   ],
   controllers: [AppController],
   providers: [AppService],

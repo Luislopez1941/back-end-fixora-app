@@ -494,17 +494,17 @@ export class MessagesService {
               },
             });
 
-            // Notificar a los emisores vía socket (un evento por emisor único)
+            // Notificar a los emisores vía socket (un evento por emisor)
             const uniqueIssuerIds = [...new Set(messagesToMark.map((m) => m.issuer_id))];
             for (const issuerId of uniqueIssuerIds) {
               const msgsFromIssuer = messagesToMark.filter((m) => m.issuer_id === issuerId);
-              for (const msg of msgsFromIssuer) {
-                this.socketGateway.sendToUser(issuerId.toString(), 'message-status-updated', {
-                  messageId: msg.id,
-                  chatId: chatId,
+              await this.socketGateway
+                .sendToUser(issuerId.toString(), 'message-status-updated', {
+                  chatId,
                   message_status: 'read',
-                }).catch(() => {});
-              }
+                  messageIds: msgsFromIssuer.map((m) => m.id),
+                })
+                .catch(() => {});
             }
           } catch {
             // No afecta al response si falla el marking

@@ -6,7 +6,7 @@ export class LoginDto {
     description: 'Email del usuario',
     example: 'usuario@ejemplo.com',
     type: 'string',
-    format: 'email'
+    format: 'email',
   })
   @IsEmail({}, { message: 'El email debe tener un formato válido' })
   @IsNotEmpty({ message: 'El email es requerido' })
@@ -16,7 +16,7 @@ export class LoginDto {
     description: 'Contraseña del usuario',
     example: 'miPassword123',
     type: 'string',
-    minLength: 6
+    minLength: 6,
   })
   @IsString({ message: 'La contraseña debe ser una cadena de texto' })
   @IsNotEmpty({ message: 'La contraseña es requerida' })

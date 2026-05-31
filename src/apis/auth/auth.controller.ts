@@ -1,5 +1,20 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, ValidationPipe } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth, ApiBody } from '@nestjs/swagger';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Patch,
+  Param,
+  Delete,
+  ValidationPipe,
+} from '@nestjs/common';
+import {
+  ApiTags,
+  ApiOperation,
+  ApiResponse,
+  ApiBearerAuth,
+  ApiBody,
+} from '@nestjs/swagger';
 import { AuthService } from './auth.service';
 import { CreateAuthDto } from './dto/create-auth.dto';
 import { UpdateAuthDto } from './dto/update-auth.dto';
@@ -11,13 +26,41 @@ import { AuthResponseDto } from './dto/auth-response.dto';
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
-  @Post('login')
-  @ApiOperation({ summary: 'Iniciar sesión', description: 'Autentica un usuario y retorna un token JWT' })
+  @Post('login-worker')
+  @ApiOperation({
+    summary: 'Iniciar sesión - Trabajador',
+    description:
+      'Autentica un trabajador/profesional y retorna un token JWT. `type` en raíz (mismo que `user.type_user`); `has_multiple_companies` y `account_type` solo en `user`.',
+  })
   @ApiBody({ type: LoginDto })
-  @ApiResponse({ status: 200, description: 'Login exitoso', type: AuthResponseDto })
+  @ApiResponse({
+    status: 200,
+    description: 'Login exitoso',
+    type: AuthResponseDto,
+  })
   @ApiResponse({ status: 401, description: 'Credenciales inválidas' })
-  async login(@Body(ValidationPipe) loginDto: LoginDto): Promise<AuthResponseDto> {
-    return this.authService.login(loginDto);
+  async loginWorker(
+    @Body(ValidationPipe) loginDto: LoginDto,
+  ): Promise<AuthResponseDto> {
+    return this.authService.loginWorker(loginDto);
   }
 
+  @Post('login-client')
+  @ApiOperation({
+    summary: 'Iniciar sesión - Cliente',
+    description:
+      'Autentica un cliente y retorna un token JWT. `type` en raíz (mismo que `user.type_user`); `has_multiple_companies` y `account_type` solo en `user`.',
+  })
+  @ApiBody({ type: LoginDto })
+  @ApiResponse({
+    status: 200,
+    description: 'Login exitoso',
+    type: AuthResponseDto,
+  })
+  @ApiResponse({ status: 401, description: 'Credenciales inválidas' })
+  async loginClient(
+    @Body(ValidationPipe) loginDto: LoginDto,
+  ): Promise<AuthResponseDto> {
+    return this.authService.loginClient(loginDto);
+  }
 }

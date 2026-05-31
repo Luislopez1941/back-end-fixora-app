@@ -25,11 +25,13 @@ export class ExampleIntegrationService {
           sender: messageData.issuer,
           timestamp: messageData.created_at,
           chat_id: messageData.chat_id,
-        }
+        },
       );
 
       if (sent) {
-        console.log(`Notificación enviada al usuario ${messageData.receiver_id}`);
+        console.log(
+          `Notificación enviada al usuario ${messageData.receiver_id}`,
+        );
       } else {
         console.log(`Usuario ${messageData.receiver_id} no está conectado`);
       }
@@ -76,10 +78,10 @@ export class ExampleIntegrationService {
   // Ejemplo: Obtener estadísticas de conexiones
   async getConnectionStats() {
     const users = this.socketService.getAllUsers();
-    
+
     return {
       total_connected: users.length,
-      users: users.map(user => ({
+      users: users.map((user) => ({
         userId: user.userId,
         email: user.email,
         connectedAt: user.connectedAt,

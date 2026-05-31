@@ -1,4 +1,12 @@
-import { IsOptional, IsArray, IsString, IsNumber, ValidateNested, Min, Max } from 'class-validator';
+import {
+  IsOptional,
+  IsArray,
+  IsString,
+  IsNumber,
+  ValidateNested,
+  Min,
+  Max,
+} from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class ProfessionSearchDto {

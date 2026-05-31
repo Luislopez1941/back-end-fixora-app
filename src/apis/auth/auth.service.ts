@@ -1,4 +1,8 @@
-import { Injectable, UnauthorizedException, BadRequestException } from '@nestjs/common';
+import {
+  Injectable,
+  UnauthorizedException,
+  BadRequestException,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CreateAuthDto } from './dto/create-auth.dto';
@@ -29,6 +33,8 @@ export class AuthService {
           first_surname: true,
           type_user: true,
           verified: true,
+          has_multiple_companies: true,
+          account_type: true,
         },
       });
 
@@ -37,7 +43,8 @@ export class AuthService {
           status: 'warning',
           message: 'El correo electrónico no está registrado',
           user: undefined,
-          token: undefined
+          token: undefined,
+          type: undefined,
         };
       }
 
@@ -48,26 +55,32 @@ export class AuthService {
           status: 'warning',
           message: 'La contraseña es incorrecta',
           user: undefined,
-          token: undefined
+          token: undefined,
+          type: undefined,
         };
       }
 
       // Generar token JWT
-      const payload = { 
-        sub: user.id, 
+      const typeUser = user.type_user ?? undefined;
+
+      const payload = {
+        sub: user.id,
         email: user.email,
-        type_user: user.type_user 
+        type_user: typeUser,
       };
       const token = this.jwtService.sign(payload);
 
       // Retornar respuesta exitosa
       return {
+        type: typeUser,
         user: {
           id: user.id,
           email: user.email,
           first_name: user.first_name,
           first_surname: user.first_surname,
-          type_user: user.type_user || undefined,
+          type_user: typeUser,
+          has_multiple_companies: user.has_multiple_companies,
+          account_type: user.account_type ?? null,
         },
         status: 'success',
         message: 'Login exitoso',
@@ -81,4 +94,165 @@ export class AuthService {
     }
   }
 
+  async loginWorker(loginDto: LoginDto): Promise<AuthResponseDto> {
+    try {
+      const { email, password } = loginDto;
+
+      // Buscar usuario por email
+      const user = await this.prisma.user.findUnique({
+        where: { email },
+        select: {
+          id: true,
+          email: true,
+          password: true,
+          first_name: true,
+          first_surname: true,
+          type_user: true,
+          verified: true,
+          has_multiple_companies: true,
+          account_type: true,
+        },
+      });
+
+      if (!user) {
+        return {
+          status: 'warning',
+          message: 'El correo electrónico no está registrado',
+          user: undefined,
+          token: undefined,
+          type: undefined,
+        };
+      }
+
+      // Validar que sea un trabajador
+      if (user.type_user !== 'worker') {
+        return {
+          status: 'warning',
+          message: 'El correo electrónico no está registrado',
+          user: undefined,
+          token: undefined,
+          type: undefined,
+        };
+      }
+
+      // Verificar contraseña
+      const isPasswordValid = await bcrypt.compare(password, user.password);
+      if (!isPasswordValid) {
+        return {
+          status: 'warning',
+          message: 'La contraseña es incorrecta',
+          user: undefined,
+          token: undefined,
+          type: undefined,
+        };
+      }
+
+      // Generar token JWT
+      const payload = {
+        sub: user.id,
+        email: user.email,
+        type_user: user.type_user,
+      };
+      const token = this.jwtService.sign(payload);
+
+      return {
+        type: user.type_user,
+        user: {
+          id: user.id,
+          email: user.email,
+          first_name: user.first_name,
+          first_surname: user.first_surname,
+          type_user: user.type_user,
+          has_multiple_companies: user.has_multiple_companies,
+          account_type: user.account_type ?? null,
+        },
+        status: 'success',
+        message: 'Login exitoso',
+        token,
+      };
+    } catch (error) {
+      throw new BadRequestException('Error al procesar el login');
+    }
+  }
+
+  async loginClient(loginDto: LoginDto): Promise<AuthResponseDto> {
+    try {
+      const { email, password } = loginDto;
+
+      // Buscar usuario por email
+      const user = await this.prisma.user.findUnique({
+        where: { email },
+        select: {
+          id: true,
+          email: true,
+          password: true,
+          first_name: true,
+          first_surname: true,
+          type_user: true,
+          verified: true,
+          has_multiple_companies: true,
+          account_type: true,
+        },
+      });
+
+      if (!user) {
+        return {
+          status: 'warning',
+          message: 'El correo electrónico no está registrado',
+          user: undefined,
+          token: undefined,
+          type: undefined,
+        };
+      }
+
+      // Validar que sea un cliente
+      if (user.type_user !== 'client') {
+        return {
+          status: 'warning',
+          message: 'El correo electrónico no está registrado',
+          user: undefined,
+          token: undefined,
+          type: undefined,
+        };
+      }
+
+      // Verificar contraseña
+      const isPasswordValid = await bcrypt.compare(password, user.password);
+      if (!isPasswordValid) {
+        return {
+          status: 'warning',
+          message: 'La contraseña es incorrecta',
+          user: undefined,
+          token: undefined,
+          type: undefined,
+        };
+      }
+
+      // Generar token JWT
+      const payload = {
+        sub: user.id,
+        email: user.email,
+        type_user: user.type_user,
+      };
+      const token = this.jwtService.sign(payload);
+
+      return {
+        type: user.type_user,
+        user: {
+          id: user.id,
+          email: user.email,
+          first_name: user.first_name,
+          first_surname: user.first_surname,
+          type_user: user.type_user,
+          has_multiple_companies: user.has_multiple_companies,
+          account_type: user.account_type ?? null,
+        },
+        status: 'success',
+        message: 'Login exitoso',
+        token,
+      };
+    } catch (error) {
+      throw new BadRequestException('Error al procesar el login');
+    }
+  }
 }

@@ -9,14 +9,13 @@ export interface AddressValidationResult {
 
 @Injectable()
 export class AddressValidationService {
-  
   /**
    * Valida y limpia una dirección antes de enviarla a Google Maps
    */
   validateAddressInput(address: string): AddressValidationResult {
     const errors: string[] = [];
     const suggestions: string[] = [];
-    
+
     // Validaciones básicas
     if (!address || typeof address !== 'string') {
       errors.push('La dirección es requerida');
@@ -24,7 +23,7 @@ export class AddressValidationService {
     }
 
     const trimmedAddress = address.trim();
-    
+
     // Verificar longitud mínima
     if (trimmedAddress.length < 10) {
       errors.push('La dirección debe tener al menos 10 caracteres');
@@ -52,8 +51,14 @@ export class AddressValidationService {
 
     // Verificar que no sea solo letras sin números (para direcciones específicas)
     // Solo aplicar esta validación si la dirección es muy corta y no tiene contexto
-    if (!/\d/.test(trimmedAddress) && trimmedAddress.length > 30 && !trimmedAddress.includes(',')) {
-      suggestions.push('Considera incluir número de casa, código postal o referencia específica');
+    if (
+      !/\d/.test(trimmedAddress) &&
+      trimmedAddress.length > 30 &&
+      !trimmedAddress.includes(',')
+    ) {
+      suggestions.push(
+        'Considera incluir número de casa, código postal o referencia específica',
+      );
     }
 
     // Verificar patrones comunes de direcciones mexicanas
@@ -64,10 +69,12 @@ export class AddressValidationService {
       /blvd\.\s+\d+/i,
       /boulevard\s+\d+/i,
       /\d+\s+de\s+\w+/i, // "123 de Mayo"
-      /\d+\s+y\s+\d+/i,  // "123 y 456"
+      /\d+\s+y\s+\d+/i, // "123 y 456"
     ];
 
-    const hasValidPattern = mexicanPatterns.some(pattern => pattern.test(trimmedAddress));
+    const hasValidPattern = mexicanPatterns.some((pattern) =>
+      pattern.test(trimmedAddress),
+    );
     if (!hasValidPattern && trimmedAddress.length > 25) {
       suggestions.push('Considera usar formato: "Calle 123, Colonia, Ciudad"');
     }
@@ -90,7 +97,7 @@ export class AddressValidationService {
       isValid: errors.length === 0,
       cleanAddress,
       suggestions,
-      errors
+      errors,
     };
   }
 
@@ -102,12 +109,20 @@ export class AddressValidationService {
     const lowerAddress = address.toLowerCase();
 
     // Sugerencias basadas en patrones comunes
-    if (!lowerAddress.includes('calle') && !lowerAddress.includes('av') && !lowerAddress.includes('avenida')) {
-      suggestions.push('Considera especificar el tipo de vía: "Calle", "Avenida", "Boulevard"');
+    if (
+      !lowerAddress.includes('calle') &&
+      !lowerAddress.includes('av') &&
+      !lowerAddress.includes('avenida')
+    ) {
+      suggestions.push(
+        'Considera especificar el tipo de vía: "Calle", "Avenida", "Boulevard"',
+      );
     }
 
     if (!lowerAddress.includes(',') && address.length > 20) {
-      suggestions.push('Usa comas para separar: "Calle 123, Colonia Centro, Ciudad"');
+      suggestions.push(
+        'Usa comas para separar: "Calle 123, Colonia Centro, Ciudad"',
+      );
     }
 
     if (!/\d/.test(address)) {
@@ -124,7 +139,11 @@ export class AddressValidationService {
   /**
    * Valida coordenadas geográficas (flexible para cualquier país)
    */
-  validateCoordinates(lat: number, lng: number, pais?: string): { isValid: boolean; errors: string[] } {
+  validateCoordinates(
+    lat: number,
+    lng: number,
+    pais?: string,
+  ): { isValid: boolean; errors: string[] } {
     const errors: string[] = [];
 
     // Validar que no sean coordenadas (0,0) que indican error
@@ -138,29 +157,38 @@ export class AddressValidationService {
     }
 
     if (lng < -180 || lng > 180) {
-      errors.push(`La longitud (${lng}) está fuera del rango válido (-180 a 180)`);
+      errors.push(
+        `La longitud (${lng}) está fuera del rango válido (-180 a 180)`,
+      );
     }
 
     // Si se especifica México, validar coordenadas mexicanas
     if (pais && pais.toLowerCase().includes('méxico')) {
       if (lat < 14.5 || lat > 32.7) {
-        errors.push(`La latitud (${lat}) está fuera del rango de México (14.5 a 32.7)`);
+        errors.push(
+          `La latitud (${lat}) está fuera del rango de México (14.5 a 32.7)`,
+        );
       }
       if (lng < -118.4 || lng > -86.7) {
-        errors.push(`La longitud (${lng}) está fuera del rango de México (-118.4 a -86.7)`);
+        errors.push(
+          `La longitud (${lng}) está fuera del rango de México (-118.4 a -86.7)`,
+        );
       }
     }
 
     return {
       isValid: errors.length === 0,
-      errors
+      errors,
     };
   }
 
   /**
    * Detecta direcciones sospechosas o spam
    */
-  detectSuspiciousAddress(address: string): { isSuspicious: boolean; reasons: string[] } {
+  detectSuspiciousAddress(address: string): {
+    isSuspicious: boolean;
+    reasons: string[];
+  } {
     const reasons: string[] = [];
     const lowerAddress = address.toLowerCase();
 
@@ -176,7 +204,7 @@ export class AddressValidationService {
       /direccion\s+de\s+prueba/i,
     ];
 
-    suspiciousPatterns.forEach(pattern => {
+    suspiciousPatterns.forEach((pattern) => {
       if (pattern.test(lowerAddress)) {
         reasons.push('Dirección parece ser de prueba');
       }
@@ -194,7 +222,7 @@ export class AddressValidationService {
 
     return {
       isSuspicious: reasons.length > 0,
-      reasons
+      reasons,
     };
   }
 }

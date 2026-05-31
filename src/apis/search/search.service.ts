@@ -1,6 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
-import { GoogleMapsService, LocationData } from '../google-maps/google-maps.service';
+import {
+  GoogleMapsService,
+  LocationData,
+} from '../google-maps/google-maps.service';
 
 export interface SearchFilters {
   query?: string;
@@ -53,15 +56,17 @@ export class SearchService {
   async searchProfessionals(filters: SearchFilters): Promise<SearchResult> {
     try {
       let searchCenter: LocationData | undefined;
-      let searchRadius = filters.location?.radius || 10; // 10km por defecto
+      const searchRadius = filters.location?.radius || 10; // 10km por defecto
 
       // Si hay ubicación, geocodificarla
       if (filters.location?.address) {
-        searchCenter = await this.googleMaps.geocodeAddress(filters.location.address);
+        searchCenter = await this.googleMaps.geocodeAddress(
+          filters.location.address,
+        );
       } else if (filters.location?.coordinates) {
         const address = await this.googleMaps.reverseGeocode(
           filters.location.coordinates.lat,
-          filters.location.coordinates.lng
+          filters.location.coordinates.lng,
         );
         searchCenter = await this.googleMaps.geocodeAddress(address);
       }
@@ -99,39 +104,41 @@ export class SearchService {
       let filteredProfessionals = professionals;
       if (searchCenter) {
         filteredProfessionals = professionals
-          .map(prof => ({
+          .map((prof) => ({
             ...prof,
             distance: this.googleMaps.calculateDistance(
-              searchCenter!.coordinates,
+              searchCenter.coordinates,
               {
                 lat: prof.location_lat || 0,
                 lng: prof.location_lng || 0,
-              }
+              },
             ),
           }))
-          .filter(prof => prof.distance <= searchRadius)
+          .filter((prof) => prof.distance <= searchRadius)
           .sort((a, b) => (a.distance || 0) - (b.distance || 0));
       }
 
       // Formatear resultados
-      const results: ProfessionalSearchResult[] = filteredProfessionals.map(prof => ({
-        id: prof.id,
-        email: prof.email,
-        first_name: prof.first_name,
-        first_surname: prof.first_surname,
-        type_user: prof.type_user || 'worker',
-        location: {
-          address: prof.location_address || '',
-          coordinates: {
-            lat: prof.location_lat || 0,
-            lng: prof.location_lng || 0,
+      const results: ProfessionalSearchResult[] = filteredProfessionals.map(
+        (prof) => ({
+          id: prof.id,
+          email: prof.email,
+          first_name: prof.first_name,
+          first_surname: prof.first_surname,
+          type_user: prof.type_user || 'worker',
+          location: {
+            address: prof.location_address || '',
+            coordinates: {
+              lat: prof.location_lat || 0,
+              lng: prof.location_lng || 0,
+            },
+            place_id: prof.location_place_id || '',
           },
-          place_id: prof.location_place_id || '',
-        },
-        distance: (prof as any).distance,
-        services: Array.isArray(prof.professions) ? prof.professions : [],
-        rating: prof.rating || 0,
-      }));
+          distance: (prof as any).distance,
+          services: Array.isArray(prof.professions) ? prof.professions : [],
+          rating: prof.rating || 0,
+        }),
+      );
 
       return {
         professionals: results,
@@ -148,7 +155,10 @@ export class SearchService {
   /**
    * Obtiene sugerencias de autocompletado para ubicaciones
    */
-  async getLocationSuggestions(input: string, userLocation?: { lat: number; lng: number }) {
+  async getLocationSuggestions(
+    input: string,
+    userLocation?: { lat: number; lng: number },
+  ) {
     try {
       return await this.googleMaps.autocompletePlaces(input, userLocation);
     } catch (error) {
@@ -183,7 +193,7 @@ export class SearchService {
         'Fotografía',
         'Diseño Gráfico',
         'Enseñanza',
-        'Entrenamiento'
+        'Entrenamiento',
       ];
     } catch (error) {
       this.logger.error('Error al obtener categorías:', error);

@@ -1,4 +1,14 @@
-import { IsInt, IsString, IsOptional, IsEnum, IsArray, IsNumber, IsObject, Min, Max } from 'class-validator';
+import {
+  IsInt,
+  IsString,
+  IsOptional,
+  IsEnum,
+  IsArray,
+  IsNumber,
+  IsObject,
+  Min,
+  Max,
+} from 'class-validator';
 
 export class CreateJobDto {
   @IsInt({ message: 'El id_user debe ser un número entero' })
@@ -20,11 +30,15 @@ export class CreateJobDto {
   location: string;
 
   @IsOptional()
-  @IsEnum(['normal', 'urgent'], { message: 'La urgencia debe ser normal o urgent' })
+  @IsEnum(['normal', 'urgent'], {
+    message: 'La urgencia debe ser normal o urgent',
+  })
   urgency?: 'normal' | 'urgent';
 
   @IsOptional()
-  @IsEnum(['open', 'in_progress', 'completed', 'cancelled'], { message: 'El estado debe ser uno de los valores válidos' })
+  @IsEnum(['open', 'in_progress', 'completed', 'cancelled'], {
+    message: 'El estado debe ser uno de los valores válidos',
+  })
   status?: 'open' | 'in_progress' | 'completed' | 'cancelled';
 
   @IsArray({ message: 'Las profesiones deben ser un array' })

@@ -1,5 +1,13 @@
-import { IsString, IsNotEmpty, IsOptional, IsInt, IsEnum, IsBoolean } from 'class-validator';
+import {
+  IsString,
+  IsNotEmpty,
+  IsOptional,
+  IsInt,
+  IsEnum,
+  IsBoolean,
+} from 'class-validator';
 import { MessageType } from '@prisma/client';
+import { MessageStatus } from './update-message-status.dto';
 
 export class CreateMessageDto {
   @IsInt({ message: 'El ID del emisor debe ser un número entero' })
@@ -22,7 +30,9 @@ export class CreateMessageDto {
   @IsOptional()
   title?: string;
 
-  @IsEnum(MessageType, { message: 'El tipo de mensaje debe ser normal o proposal' })
+  @IsEnum(MessageType, {
+    message: 'El tipo de mensaje debe ser normal o proposal',
+  })
   @IsNotEmpty({ message: 'El tipo de mensaje es requerido' })
   type_message: MessageType;
 
@@ -34,9 +44,11 @@ export class CreateMessageDto {
   @IsNotEmpty({ message: 'El último remitente es requerido' })
   last_message_sender: string;
 
-  @IsString({ message: 'El estado del mensaje debe ser una cadena de texto' })
-  @IsNotEmpty({ message: 'El estado del mensaje es requerido' })
-  message_status: string;
+  @IsEnum(MessageStatus, {
+    message: 'El estado del mensaje debe ser: sent, delivered, read, o failed',
+  })
+  @IsOptional()
+  message_status?: MessageStatus;
 
   @IsBoolean({ message: 'El estado en línea debe ser un booleano' })
   @IsOptional()

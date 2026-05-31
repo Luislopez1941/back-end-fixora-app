@@ -72,16 +72,18 @@ export class GoogleMapsService {
         },
         place_id: result.place_id,
         formatted_address: result.formatted_address,
-        bounds: result.geometry.bounds ? {
-          northeast: {
-            lat: result.geometry.bounds.northeast.lat,
-            lng: result.geometry.bounds.northeast.lng,
-          },
-          southwest: {
-            lat: result.geometry.bounds.southwest.lat,
-            lng: result.geometry.bounds.southwest.lng,
-          },
-        } : undefined,
+        bounds: result.geometry.bounds
+          ? {
+              northeast: {
+                lat: result.geometry.bounds.northeast.lat,
+                lng: result.geometry.bounds.northeast.lng,
+              },
+              southwest: {
+                lat: result.geometry.bounds.southwest.lat,
+                lng: result.geometry.bounds.southwest.lng,
+              },
+            }
+          : undefined,
       };
     } catch (error) {
       this.logger.error('Error en geocoding:', error);
@@ -120,7 +122,10 @@ export class GoogleMapsService {
   /**
    * Obtiene sugerencias de lugares para autocompletado
    */
-  async autocompletePlaces(input: string, location?: { lat: number; lng: number }): Promise<PlaceSuggestion[]> {
+  async autocompletePlaces(
+    input: string,
+    location?: { lat: number; lng: number },
+  ): Promise<PlaceSuggestion[]> {
     try {
       const apiKey = this.configService.get<string>('API_KEY_GOOGLE');
       if (!apiKey) {
@@ -151,24 +156,29 @@ export class GoogleMapsService {
         return [];
       }
 
-      return response.data.predictions.map(prediction => ({
+      return response.data.predictions.map((prediction) => ({
         place_id: prediction.place_id,
         description: prediction.description,
         structured_formatting: {
-          main_text: prediction.structured_formatting?.main_text || prediction.description,
-          secondary_text: prediction.structured_formatting?.secondary_text || '',
+          main_text:
+            prediction.structured_formatting?.main_text ||
+            prediction.description,
+          secondary_text:
+            prediction.structured_formatting?.secondary_text || '',
         },
         types: prediction.types || [],
       }));
     } catch (error) {
       this.logger.error('Error al obtener sugerencias de lugares:', error);
-      
+
       // Si es un error de API de Google, devolver array vacío en lugar de lanzar error
       if (error.response?.status === 400 || error.response?.status === 403) {
-        this.logger.warn('Error de API de Google Maps, devolviendo array vacío');
+        this.logger.warn(
+          'Error de API de Google Maps, devolviendo array vacío',
+        );
         return [];
       }
-      
+
       throw new Error('Error al obtener sugerencias de lugares');
     }
   }
@@ -206,16 +216,18 @@ export class GoogleMapsService {
         },
         place_id: result.place_id,
         formatted_address: result.formatted_address,
-        bounds: result.geometry.bounds ? {
-          northeast: {
-            lat: result.geometry.bounds.northeast.lat,
-            lng: result.geometry.bounds.northeast.lng,
-          },
-          southwest: {
-            lat: result.geometry.bounds.southwest.lat,
-            lng: result.geometry.bounds.southwest.lng,
-          },
-        } : undefined,
+        bounds: result.geometry.bounds
+          ? {
+              northeast: {
+                lat: result.geometry.bounds.northeast.lat,
+                lng: result.geometry.bounds.northeast.lng,
+              },
+              southwest: {
+                lat: result.geometry.bounds.southwest.lat,
+                lng: result.geometry.bounds.southwest.lng,
+              },
+            }
+          : undefined,
       };
     } catch (error) {
       this.logger.error('Error al obtener detalles del lugar:', error);
@@ -226,18 +238,23 @@ export class GoogleMapsService {
   /**
    * Busca direcciones con sugerencias (lógica del servicio)
    */
-  async searchAddresses(query: string, lat?: number, lng?: number, country?: string): Promise<{data: any[], status: string, message: string}> {
-    let pais = 'México';
+  async searchAddresses(
+    query: string,
+    lat?: number,
+    lng?: number,
+    country?: string,
+  ): Promise<{ data: any[]; status: string; message: string }> {
+    const pais = 'México';
     try {
       // Construir query con país si se especifica
-      let searchQuery = query.trim();
+      const searchQuery = query.trim();
       if (!searchQuery) {
         throw new Error('La consulta de búsqueda no puede estar vacía');
       }
-      
+
       // Siempre agregar México al final para dirigir búsquedas a México
       const countryToUse = country || pais;
-      
+
       // Primero intentar con sugerencias de ciudades mexicanas
       try {
         const mexicanSuggestions = await this.getMexicanCitySuggestions(query);
@@ -250,62 +267,86 @@ export class GoogleMapsService {
 
       // Intentar usar autocompletado de Google Maps
       try {
-        const location = (lat !== undefined && lng !== undefined) ? { lat, lng } : undefined;
+        const location =
+          lat !== undefined && lng !== undefined ? { lat, lng } : undefined;
         const suggestions = await this.autocompletePlaces(query, location);
-        
+
         if (suggestions && suggestions.length > 0) {
           // Filtrar sugerencias que contengan México o sean de México
-          const mexicoSuggestions = suggestions.filter(suggestion => 
-            suggestion.description.toLowerCase().includes('méxico') || 
-            suggestion.description.toLowerCase().includes('mexico') ||
-            suggestion.description.toLowerCase().includes('mx')
+          const mexicoSuggestions = suggestions.filter(
+            (suggestion) =>
+              suggestion.description.toLowerCase().includes('méxico') ||
+              suggestion.description.toLowerCase().includes('mexico') ||
+              suggestion.description.toLowerCase().includes('mx'),
           );
-          
+
           // Si hay sugerencias de México, usarlas; si no, usar todas las sugerencias
-          const finalSuggestions = mexicoSuggestions.length > 0 ? mexicoSuggestions : suggestions;
-          
+          const finalSuggestions =
+            mexicoSuggestions.length > 0 ? mexicoSuggestions : suggestions;
+
           // Formatear respuesta para mejor uso en frontend
-          const result = finalSuggestions.map(suggestion => ({
+          const result = finalSuggestions.map((suggestion) => ({
             place_id: suggestion.place_id,
             description: suggestion.description,
             main_text: suggestion.structured_formatting.main_text,
             secondary_text: suggestion.structured_formatting.secondary_text,
-            types: suggestion.types || []
+            types: suggestion.types || [],
           }));
-          
-          return {data: result, status: 'success', message: 'Sugerencias de direcciones encontradas'};
+
+          return {
+            data: result,
+            status: 'success',
+            message: 'Sugerencias de direcciones encontradas',
+          };
         }
       } catch (autocompleteError) {
-        this.logger.log('Autocompletado falló, usando geocoding como fallback:', autocompleteError.message);
+        this.logger.log(
+          'Autocompletado falló, usando geocoding como fallback:',
+          autocompleteError.message,
+        );
       }
-      
+
       // Fallback: usar geocoding para generar una sugerencia
       try {
         const geocodeResult = await this.geocodeAddress(searchQuery);
 
-        let result = [{
+        const result = [{
           place_id: geocodeResult.place_id,
           description: geocodeResult.formatted_address,
           main_text: query,
           secondary_text: geocodeResult.formatted_address.replace(query, '').trim(),
           types: ['geocode']
         }];
-        
-        return {data: result, status: 'success', message: 'Sugerencia de dirección generada correctamente'};
-        } catch (geocodeError) {
-          this.logger.error('Error en geocoding fallback:', geocodeError);
-          return {data: [], status: 'error', message: 'Error al procesar la búsqueda de direcciones'};
-        }
-      } catch (error) {
-        this.logger.error('Error en searchAddresses:', error);
-        return {data: [], status: 'error', message: 'Error interno del servidor'};
+
+        return {
+          data: result,
+          status: 'success',
+          message: 'Sugerencia de dirección generada correctamente',
+        };
+      } catch (geocodeError) {
+        this.logger.error('Error en geocoding fallback:', geocodeError);
+        return {
+          data: [],
+          status: 'error',
+          message: 'Error al procesar la búsqueda de direcciones',
+        };
       }
+    } catch (error) {
+      this.logger.error('Error en searchAddresses:', error);
+      return {
+        data: [],
+        status: 'error',
+        message: 'Error interno del servidor',
+      };
+    }
   }
 
   /**
    * Obtiene sugerencias específicas de ciudades mexicanas
    */
-  async getMexicanCitySuggestions(query: string): Promise<{data: any[], status: string, message: string}> {
+  async getMexicanCitySuggestions(
+    query: string,
+  ): Promise<{ data: any[]; status: string; message: string }> {
     try {
       const apiKey = this.configService.get<string>('API_KEY_GOOGLE');
       if (!apiKey) {
@@ -314,36 +355,72 @@ export class GoogleMapsService {
 
       // Lista de ciudades mexicanas populares para sugerencias
       const mexicanCities = [
-        'Ciudad de México', 'Guadalajara', 'Monterrey', 'Puebla', 'Tijuana',
-        'León', 'Juárez', 'Torreón', 'Querétaro', 'San Luis Potosí',
-        'Mérida', 'Mexicali', 'Aguascalientes', 'Acapulco', 'Cancún',
-        'Saltillo', 'Hermosillo', 'Morelia', 'Villahermosa', 'Reynosa',
-        'Tuxtla Gutiérrez', 'Toluca', 'Culiacán', 'Chihuahua', 'Durango',
-        'Veracruz', 'Xalapa', 'Tampico', 'Mazatlán', 'Nuevo Laredo'
+        'Ciudad de México',
+        'Guadalajara',
+        'Monterrey',
+        'Puebla',
+        'Tijuana',
+        'León',
+        'Juárez',
+        'Torreón',
+        'Querétaro',
+        'San Luis Potosí',
+        'Mérida',
+        'Mexicali',
+        'Aguascalientes',
+        'Acapulco',
+        'Cancún',
+        'Saltillo',
+        'Hermosillo',
+        'Morelia',
+        'Villahermosa',
+        'Reynosa',
+        'Tuxtla Gutiérrez',
+        'Toluca',
+        'Culiacán',
+        'Chihuahua',
+        'Durango',
+        'Veracruz',
+        'Xalapa',
+        'Tampico',
+        'Mazatlán',
+        'Nuevo Laredo',
       ];
 
       // Filtrar ciudades que coincidan con la query
-      const matchingCities = mexicanCities.filter(city => 
-        city.toLowerCase().includes(query.toLowerCase())
+      const matchingCities = mexicanCities.filter((city) =>
+        city.toLowerCase().includes(query.toLowerCase()),
       );
 
       // Si encontramos coincidencias, devolverlas formateadas
       if (matchingCities.length > 0) {
-        const result = matchingCities.slice(0, 5).map(city => ({
+        const result = matchingCities.slice(0, 5).map((city) => ({
           place_id: `mexico_${city.toLowerCase().replace(/\s+/g, '_')}`,
           description: `${city}, México`,
           main_text: city,
           secondary_text: 'México',
-          types: ['locality', 'political']
+          types: ['locality', 'political'],
         }));
-        
-        return {data: result, status: 'success', message: 'Sugerencias de ciudades mexicanas encontradas'};
+
+        return {
+          data: result,
+          status: 'success',
+          message: 'Sugerencias de ciudades mexicanas encontradas',
+        };
       }
 
-      return {data: [], status: 'warning', message: 'No se encontraron ciudades mexicanas que coincidan'};
+      return {
+        data: [],
+        status: 'warning',
+        message: 'No se encontraron ciudades mexicanas que coincidan',
+      };
     } catch (error) {
       this.logger.error('Error en getMexicanCitySuggestions:', error);
-      return {data: [], status: 'error', message: 'Error al obtener sugerencias de ciudades mexicanas'};
+      return {
+        data: [],
+        status: 'error',
+        message: 'Error al obtener sugerencias de ciudades mexicanas',
+      };
     }
   }
 
@@ -352,7 +429,7 @@ export class GoogleMapsService {
    */
   calculateDistance(
     point1: { lat: number; lng: number },
-    point2: { lat: number; lng: number }
+    point2: { lat: number; lng: number },
   ): number {
     const R = 6371; // Radio de la Tierra en km
     const dLat = this.deg2rad(point2.lat - point1.lat);
@@ -365,6 +442,36 @@ export class GoogleMapsService {
         Math.sin(dLon / 2);
     const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     return R * c;
+  }
+
+  buildStaticMapUrl(
+    lat: number,
+    lng: number,
+    width = 600,
+    height = 280,
+  ): string | null {
+    const apiKey = this.configService.get<string>('API_KEY_GOOGLE');
+    if (!apiKey) {
+      return null;
+    }
+
+    const center = `${lat},${lng}`;
+    const marker = `color:0x3f7dc0%7C${lat},${lng}`;
+    const params = new URLSearchParams({
+      center,
+      zoom: '15',
+      size: `${width}x${height}`,
+      scale: '2',
+      maptype: 'roadmap',
+      markers: marker,
+      key: apiKey,
+    });
+
+    return `https://maps.googleapis.com/maps/api/staticmap?${params.toString()}`;
+  }
+
+  buildGoogleMapsOpenUrl(lat: number, lng: number): string {
+    return `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`;
   }
 
   private deg2rad(deg: number): number {

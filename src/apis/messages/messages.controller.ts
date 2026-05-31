@@ -1,4 +1,15 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, Query, ValidationPipe, Put } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Patch,
+  Param,
+  Delete,
+  Query,
+  ValidationPipe,
+  Put,
+} from '@nestjs/common';
 import { MessagesService } from './messages.service';
 import { CreateMessageDto } from './dto/create-message.dto';
 import { UpdateMessageDto } from './dto/update-message.dto';
@@ -14,7 +25,10 @@ export class MessagesController {
   }
 
   @Get()
-  async findAll(@Query('chatId') chatId?: string, @Query('userId') userId?: string) {
+  async findAll(
+    @Query('chatId') chatId?: string,
+    @Query('userId') userId?: string,
+  ) {
     if (chatId) {
       return this.messagesService.findByChat(+chatId);
     }
@@ -25,18 +39,48 @@ export class MessagesController {
   }
 
   @Get('get-chat/:issuerId/:receiverId')
-  async getChat(@Param('issuerId') issuerId: string, @Param('receiverId') receiverId: string) {
-    return this.messagesService.getChat(+issuerId, +receiverId);
+  async getChat(
+    @Param('issuerId') issuerId: string,
+    @Param('receiverId') receiverId: string,
+    @Query('userId') userId?: string,
+  ) {
+    return this.messagesService.getChat(
+      +issuerId,
+      +receiverId,
+      userId ? +userId : undefined,
+    );
   }
 
   @Get('get-chat-by-user/:chatId/:userId')
-  async getChatByUser(@Param('chatId') chatId: string, @Param('userId') userId: string) {
+  async getChatByUser(
+    @Param('chatId') chatId: string,
+    @Param('userId') userId: string,
+  ) {
     return this.messagesService.getChatByUser(+chatId, +userId);
-  } 
+  }
+
+  @Get('get-more-messages/:chatId/:userId')
+  async getMoreMessages(
+    @Param('chatId') chatId: string,
+    @Param('userId') userId: string,
+    @Query('beforeMessageId') beforeMessageId?: string,
+  ) {
+    return this.messagesService.getMoreMessages(
+      +chatId,
+      +userId,
+      beforeMessageId ? +beforeMessageId : undefined,
+    );
+  }
 
   @Get('by-chat/:chatId')
-  async findByChat(@Param('chatId') chatId: string) {
-    return this.messagesService.findByChat(+chatId);
+  async findByChat(
+    @Param('chatId') chatId: string,
+    @Query('userId') userId?: string,
+  ) {
+    return this.messagesService.findByChat(
+      +chatId,
+      userId ? +userId : undefined,
+    );
   }
 
   @Get('by-user/:userId')
@@ -50,15 +94,20 @@ export class MessagesController {
   }
 
   @Patch(':id')
-  async update(@Param('id') id: string, @Body(ValidationPipe) updateMessageDto: UpdateMessageDto) {
+  async update(
+    @Param('id') id: string,
+    @Body(ValidationPipe) updateMessageDto: UpdateMessageDto,
+  ) {
     return this.messagesService.update(+id, updateMessageDto);
   }
 
   @Patch('status/:id')
-  async updateStatus(@Param('id') id: string, @Body(ValidationPipe) updateStatusDto: UpdateMessageStatusDto) {
+  async updateStatus(
+    @Param('id') id: string,
+    @Body(ValidationPipe) updateStatusDto: UpdateMessageStatusDto,
+  ) {
     return this.messagesService.updateStatus(+id, updateStatusDto);
   }
-
 
   @Delete(':id')
   async remove(@Param('id') id: string) {

@@ -15,20 +15,22 @@ async function bootstrap() {
   app.use(require('express').urlencoded({ limit: '10mb', extended: true }));
 
   // Configurar validación global
-  app.useGlobalPipes(new ValidationPipe({
-    whitelist: true,
-    forbidNonWhitelisted: true,
-    transform: true,
-    transformOptions: {
-      enableImplicitConversion: true,
-    },
-    exceptionFactory: (errors) => {
-      const messages = errors.map(error => {
-        return Object.values(error.constraints || {}).join(', ');
-      });
-      return new ValidationPipe().createExceptionFactory()(errors);
-    },
-  }));
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+      transformOptions: {
+        enableImplicitConversion: true,
+      },
+      exceptionFactory: (errors) => {
+        const messages = errors.map((error) => {
+          return Object.values(error.constraints || {}).join(', ');
+        });
+        return new ValidationPipe().createExceptionFactory()(errors);
+      },
+    }),
+  );
 
   // Habilitar CORS
   app.enableCors();
@@ -52,36 +54,46 @@ async function bootstrap() {
   });
 
   // Configurar Scalar con la documentación generada automáticamente
-  app.use('/docs', apiReference({ 
-    spec: {
-      url: '/swagger-json'
-    },
-    theme: 'purple',
-    layout: 'modern',
-    configuration: {
+  app.use(
+    '/docs',
+    apiReference({
+      spec: {
+        url: '/swagger-json',
+      },
       theme: 'purple',
       layout: 'modern',
-      showSidebar: true,
-      hideDownloadButton: false,
-      hideSearch: false,
-      hideInfo: false,
-      hideServers: false,
-      hideModels: false,
-      hideFooter: false,
-      hideThemeToggle: false,
-      hideSpecUrl: false,
-      hideDefaultLanguage: false,
-      hideTryIt: false,
-      hideAuthentication: false,
-      hideCurl: false
-    }
-  }));
-
+      configuration: {
+        theme: 'purple',
+        layout: 'modern',
+        showSidebar: true,
+        hideDownloadButton: false,
+        hideSearch: false,
+        hideInfo: false,
+        hideServers: false,
+        hideModels: false,
+        hideFooter: false,
+        hideThemeToggle: false,
+        hideSpecUrl: false,
+        hideDefaultLanguage: false,
+        hideTryIt: false,
+        hideAuthentication: false,
+        hideCurl: false,
+      },
+    }),
+  );
 
   await app.listen(process.env.PORT ?? 3000);
-  console.log(`🚀 Aplicación ejecutándose en: http://localhost:${process.env.PORT ?? 3000}`);
-  console.log(`📚 Documentación Scalar (raíz): http://localhost:${process.env.PORT ?? 3000}/`);
-  console.log(`📚 Documentación Scalar (directa): http://localhost:${process.env.PORT ?? 3000}/docs`);
-  console.log(`📖 Documentación Swagger: http://localhost:${process.env.PORT ?? 3000}/swagger`);
+  console.log(
+    `🚀 Aplicación ejecutándose en: http://localhost:${process.env.PORT ?? 3000}`,
+  );
+  console.log(
+    `📚 Documentación Scalar (raíz): http://localhost:${process.env.PORT ?? 3000}/`,
+  );
+  console.log(
+    `📚 Documentación Scalar (directa): http://localhost:${process.env.PORT ?? 3000}/docs`,
+  );
+  console.log(
+    `📖 Documentación Swagger: http://localhost:${process.env.PORT ?? 3000}/swagger`,
+  );
 }
 bootstrap();

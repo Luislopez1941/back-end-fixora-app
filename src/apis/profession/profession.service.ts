@@ -11,30 +11,30 @@ export class ProfessionService {
     try {
       // Verificar si la profesión ya existe
       const existingProfession = await this.prisma.profession.findUnique({
-        where: { name: createProfessionDto.name }
+        where: { name: createProfessionDto.name },
       });
 
       if (existingProfession) {
         return {
           status: 'warning',
-          message: 'La profesión ya existe'
+          message: 'La profesión ya existe',
         };
       }
 
       const profession = await this.prisma.profession.create({
-        data: createProfessionDto
+        data: createProfessionDto,
       });
 
       return {
         status: 'success',
         message: 'Profesión creada exitosamente',
-        data: profession
+        data: profession,
       };
     } catch (error) {
       console.error('Error en create profession:', error);
       return {
         status: 'error',
-        message: 'Error al crear la profesión'
+        message: 'Error al crear la profesión',
       };
     }
   }
@@ -42,19 +42,19 @@ export class ProfessionService {
   async findAll() {
     try {
       const professions = await this.prisma.profession.findMany({
-        orderBy: { name: 'asc' }
+        orderBy: { name: 'asc' },
       });
 
       return {
         status: 'success',
         message: 'Profesiones obtenidas exitosamente',
-        data: professions
+        data: professions,
       };
     } catch (error) {
       console.error('Error en findAll professions:', error);
       return {
         status: 'error',
-        message: 'Error al obtener las profesiones'
+        message: 'Error al obtener las profesiones',
       };
     }
   }
@@ -62,26 +62,26 @@ export class ProfessionService {
   async findOne(id: number) {
     try {
       const profession = await this.prisma.profession.findUnique({
-        where: { id }
+        where: { id },
       });
 
       if (!profession) {
         return {
           status: 'warning',
-          message: 'Profesión no encontrada'
+          message: 'Profesión no encontrada',
         };
       }
 
       return {
         status: 'success',
         message: 'Profesión encontrada',
-        data: profession
+        data: profession,
       };
     } catch (error) {
       console.error('Error en findOne profession:', error);
       return {
         status: 'error',
-        message: 'Error al obtener la profesión'
+        message: 'Error al obtener la profesión',
       };
     }
   }
@@ -89,13 +89,13 @@ export class ProfessionService {
   async update(id: number, updateProfessionDto: UpdateProfessionDto) {
     try {
       const existingProfession = await this.prisma.profession.findUnique({
-        where: { id }
+        where: { id },
       });
 
       if (!existingProfession) {
         return {
           status: 'warning',
-          message: 'Profesión no encontrada'
+          message: 'Profesión no encontrada',
         };
       }
 
@@ -104,33 +104,33 @@ export class ProfessionService {
         const duplicateProfession = await this.prisma.profession.findFirst({
           where: {
             name: updateProfessionDto.name,
-            id: { not: id }
-          }
+            id: { not: id },
+          },
         });
 
         if (duplicateProfession) {
           return {
             status: 'warning',
-            message: 'Ya existe una profesión con ese nombre'
+            message: 'Ya existe una profesión con ese nombre',
           };
         }
       }
 
       const profession = await this.prisma.profession.update({
         where: { id },
-        data: updateProfessionDto
+        data: updateProfessionDto,
       });
 
       return {
         status: 'success',
         message: 'Profesión actualizada exitosamente',
-        data: profession
+        data: profession,
       };
     } catch (error) {
       console.error('Error en update profession:', error);
       return {
         status: 'error',
-        message: 'Error al actualizar la profesión'
+        message: 'Error al actualizar la profesión',
       };
     }
   }
@@ -138,64 +138,73 @@ export class ProfessionService {
   async remove(id: number) {
     try {
       const existingProfession = await this.prisma.profession.findUnique({
-        where: { id }
+        where: { id },
       });
 
       if (!existingProfession) {
         return {
           status: 'warning',
-          message: 'Profesión no encontrada'
+          message: 'Profesión no encontrada',
         };
       }
 
       await this.prisma.profession.delete({
-        where: { id }
+        where: { id },
       });
 
       return {
         status: 'success',
-        message: 'Profesión eliminada exitosamente'
+        message: 'Profesión eliminada exitosamente',
       };
     } catch (error) {
       console.error('Error en remove profession:', error);
       return {
         status: 'error',
-        message: 'Error al eliminar la profesión'
+        message: 'Error al eliminar la profesión',
       };
     }
   }
 
   async searchProfessions(searchTerm: string) {
     try {
-      if (!searchTerm || searchTerm.trim() === '') {
+      const term = searchTerm?.trim() || '';
+
+      // Si está vacío, devolver los primeros 20
+      if (term === '') {
+        const professions = await this.prisma.profession.findMany({
+          orderBy: { name: 'asc' },
+          take: 20,
+        });
+
         return {
-          status: 'warning',
-          message: 'El término de búsqueda no puede estar vacío',
-          data: []
+          status: 'success',
+          message: 'Primeras 20 profesiones',
+          data: professions,
         };
       }
 
+      // Buscar profesiones que coincidan con el término
       const professions = await this.prisma.profession.findMany({
         where: {
           name: {
-            contains: searchTerm.trim(),
-            mode: 'insensitive' // Búsqueda case-insensitive
-          }
+            contains: term,
+            mode: 'insensitive',
+          },
         },
-        orderBy: { name: 'asc' }
+        orderBy: { name: 'asc' },
       });
 
       return {
         status: 'success',
         message: 'Búsqueda realizada exitosamente',
-        data: professions
+        data: professions,
       };
     } catch (error) {
       console.error('Error en searchProfessions:', error);
       return {
         status: 'error',
         message: 'Error en la búsqueda de profesiones',
-        data: []
+        data: [],
       };
     }
   }

@@ -1,4 +1,13 @@
-import { IsInt, IsString, IsOptional, IsEnum, IsArray, Min } from 'class-validator';
+import {
+  IsInt,
+  IsString,
+  IsOptional,
+  IsEnum,
+  IsArray,
+  IsNumber,
+  Min,
+  Max,
+} from 'class-validator';
 
 export class CreateJobProposalDto {
   @IsInt({ message: 'El user_id debe ser un número entero' })
@@ -23,10 +32,39 @@ export class CreateJobProposalDto {
   images?: string[];
 
   @IsOptional()
-  @IsEnum(['active', 'canceled', 'accepted', 'finished_work', 'completed_work', 'payment_completed', 'confirmed_payment', 'payment_pending', 'payment_failed', 'payment_refunded', 'payment_expired', 'payment_cancelled'], { 
-    message: 'El estado debe ser uno de los valores válidos del enum ProposalStatus' 
-  })
-  status?: 'active' | 'canceled' | 'accepted' | 'finished_work' | 'completed_work' | 'payment_completed' | 'confirmed_payment' | 'payment_pending' | 'payment_failed' | 'payment_refunded' | 'payment_expired' | 'payment_cancelled';
+  @IsEnum(
+    [
+      'active',
+      'canceled',
+      'accepted',
+      'finished_work',
+      'completed_work',
+      'payment_completed',
+      'confirmed_payment',
+      'payment_pending',
+      'payment_failed',
+      'payment_refunded',
+      'payment_expired',
+      'payment_cancelled',
+    ],
+    {
+      message:
+        'El estado debe ser uno de los valores válidos del enum ProposalStatus',
+    },
+  )
+  status?:
+    | 'active'
+    | 'canceled'
+    | 'accepted'
+    | 'finished_work'
+    | 'completed_work'
+    | 'payment_completed'
+    | 'confirmed_payment'
+    | 'payment_pending'
+    | 'payment_failed'
+    | 'payment_refunded'
+    | 'payment_expired'
+    | 'payment_cancelled';
 
   // Campos de precio
   @IsOptional()
@@ -40,7 +78,10 @@ export class CreateJobProposalDto {
 
   @IsOptional()
   @IsArray({ message: 'Los métodos de pago deben ser un array' })
-  @IsString({ each: true, message: 'Cada método de pago debe ser una cadena de texto' })
+  @IsString({
+    each: true,
+    message: 'Cada método de pago debe ser una cadena de texto',
+  })
   accepts_payment_methods?: string[];
 
   // Campos opcionales que el frontend puede enviar pero que ignoramos
@@ -55,4 +96,24 @@ export class CreateJobProposalDto {
   @IsOptional()
   @IsString()
   message_status?: string;
+
+  @IsOptional()
+  @IsString()
+  location_address?: string;
+
+  @IsOptional()
+  @IsNumber({}, { message: 'location_lat debe ser un número' })
+  @Min(-90)
+  @Max(90)
+  location_lat?: number;
+
+  @IsOptional()
+  @IsNumber({}, { message: 'location_lng debe ser un número' })
+  @Min(-180)
+  @Max(180)
+  location_lng?: number;
+
+  @IsOptional()
+  @IsString()
+  location_note?: string;
 }
