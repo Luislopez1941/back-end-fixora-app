@@ -1,14 +1,28 @@
+// OpenTelemetry primero: así instrumenta http, express, Nest y Prisma desde que se cargan
+import './tracing';
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module';
+import { RedisIoAdapter } from './apis/socket/redis-io.adapter';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { apiReference } from '@scalar/nestjs-api-reference';
 import { Request, Response } from 'express';
+import { createCompressionMiddleware } from './common/http/compression.middleware';
+import { requestTimingMiddleware } from './common/http/request-timing.middleware';
+import {
+  buildCdnRewriter,
+  CdnUrlInterceptor,
+} from './common/cdn/cdn-url.interceptor';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, {
     bodyParser: true,
   });
+
+  // Socket.IO compartido entre las copias del servidor (PM2 en clúster) cuando hay Redis
+  const redisIoAdapter = new RedisIoAdapter(app);
+  await redisIoAdapter.connectToRedis(process.env.REDIS_URL);
+  app.useWebSocketAdapter(redisIoAdapter);
 
   // Configurar límite de tamaño del payload (10MB)
   app.use(require('express').json({ limit: '10mb' }));
@@ -34,6 +48,22 @@ async function bootstrap() {
 
   // Habilitar CORS
   app.enableCors();
+
+  // Tiempo de cada petición (cabecera Server-Timing) y aviso en el log de las lentas
+  app.use(requestTimingMiddleware);
+
+  // Respuestas comprimidas con Brotli (o Gzip si el cliente no lo acepta): JSON 70-90% más ligero
+  app.use(createCompressionMiddleware(1024));
+
+  // Imágenes desde la CDN: con CDN_PUBLIC_URL las URLs de Supabase Storage salen apuntando a la CDN
+  const cdnRewrite = buildCdnRewriter(
+    process.env.SUPABASE_URL,
+    process.env.CDN_PUBLIC_URL,
+  );
+  if (cdnRewrite) {
+    app.useGlobalInterceptors(new CdnUrlInterceptor(cdnRewrite));
+    console.log(`🌐 Imágenes servidas desde CDN: ${process.env.CDN_PUBLIC_URL}`);
+  }
 
   // Configurar Swagger
   const config = new DocumentBuilder()

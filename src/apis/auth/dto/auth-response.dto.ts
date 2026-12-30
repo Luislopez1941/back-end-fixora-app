@@ -34,6 +34,12 @@ export class AuthResponseDto {
         nullable: true,
         description: 'Tipo de cuenta (texto libre).',
       },
+      location_place_id: { type: 'string', example: 'ChIJlSbD6vD8T48RnI1MSCrF8MQ', nullable: true },
+      location_address: { type: 'string', example: 'Av. Tulum 123', nullable: true },
+      location_city: { type: 'string', example: 'Cancún', nullable: true },
+      location_state: { type: 'string', example: 'Quintana Roo', nullable: true },
+      location_country: { type: 'string', example: 'México', nullable: true },
+      location_postal_code: { type: 'string', example: '77500', nullable: true },
     },
     nullable: true,
   })
@@ -45,6 +51,12 @@ export class AuthResponseDto {
     type_user?: UserType | null;
     has_multiple_companies: boolean;
     account_type?: string | null;
+    location_place_id?: string | null;
+    location_address?: string | null;
+    location_city?: string | null;
+    location_state?: string | null;
+    location_country?: string | null;
+    location_postal_code?: string | null;
   };
 
   @ApiProperty({

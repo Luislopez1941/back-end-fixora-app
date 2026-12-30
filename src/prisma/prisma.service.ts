@@ -5,6 +5,24 @@ import { PrismaClient } from '@prisma/client';
 export class PrismaService extends PrismaClient implements OnModuleInit {
   private readonly logger = new Logger(PrismaService.name);
 
+  constructor() {
+    // Seguridad: la contraseña (hash) nunca sale en las consultas de usuarios. Solo el login la pide con
+    // `select: { password: true }`, que sí la trae.
+    super({
+      omit: { user: { password: true } },
+      // Consultas como eventos para detectar las lentas (no se imprimen todas)
+      log: [{ emit: 'event', level: 'query' }],
+    });
+
+    // Consultas que tardan más de SLOW_QUERY_MS (por defecto 300 ms) quedan en el log con su duración
+    const slowMs = Number(process.env.SLOW_QUERY_MS) || 300;
+    (this as any).$on('query', (e: { query: string; duration: number }) => {
+      if (e.duration >= slowMs) {
+        this.logger.warn(`🐢 Consulta de ${e.duration} ms: ${e.query.slice(0, 300)}`);
+      }
+    });
+  }
+
   async onModuleInit() {
     const maxRetries = 3;
     const retryDelay = 2000;

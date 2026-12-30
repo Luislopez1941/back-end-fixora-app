@@ -7,6 +7,7 @@ import {
   Param,
   Delete,
   ValidationPipe,
+  HttpCode,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -19,6 +20,7 @@ import { AuthService } from './auth.service';
 import { CreateAuthDto } from './dto/create-auth.dto';
 import { UpdateAuthDto } from './dto/update-auth.dto';
 import { LoginDto } from './dto/login.dto';
+import { ChangePasswordDto } from './dto/change-password.dto';
 import { AuthResponseDto } from './dto/auth-response.dto';
 
 @ApiTags('Autenticación')
@@ -27,6 +29,7 @@ export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
   @Post('login-worker')
+  @HttpCode(200)
   @ApiOperation({
     summary: 'Iniciar sesión - Trabajador',
     description:
@@ -46,6 +49,7 @@ export class AuthController {
   }
 
   @Post('login-client')
+  @HttpCode(200)
   @ApiOperation({
     summary: 'Iniciar sesión - Cliente',
     description:
@@ -62,5 +66,27 @@ export class AuthController {
     @Body(ValidationPipe) loginDto: LoginDto,
   ): Promise<AuthResponseDto> {
     return this.authService.loginClient(loginDto);
+  }
+
+  @Patch('change-password')
+  @ApiOperation({
+    summary: 'Cambiar contraseña',
+    description: 'Verifica la contraseña actual y actualiza la contraseña del usuario.',
+  })
+  @ApiBody({ type: ChangePasswordDto })
+  @ApiResponse({
+    status: 200,
+    description: 'Contraseña actualizada correctamente',
+  })
+  @ApiResponse({ status: 401, description: 'Contraseña actual incorrecta' })
+  @ApiResponse({ status: 400, description: 'Datos inválidos' })
+  async changePassword(
+    @Body(ValidationPipe) changePasswordDto: ChangePasswordDto,
+  ): Promise<{ status: string; message: string }> {
+    return this.authService.changePassword(
+      changePasswordDto.userId,
+      changePasswordDto.currentPassword,
+      changePasswordDto.newPassword,
+    );
   }
 }

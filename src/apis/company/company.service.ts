@@ -10,6 +10,7 @@ import { normalizeProfessionsForStorage } from '../user/utils/normalize-professi
 import { GoogleMapsService } from '../google-maps/google-maps.service';
 import { AddressValidationService } from '../validation/address-validation.service';
 import { SupabaseStorageService } from '../storage/supabase-storage.service';
+import { SaveMyStoreDto } from './dto/save-my-store.dto';
 
 @Injectable()
 export class CompanyService {
@@ -257,6 +258,91 @@ export class CompanyService {
         message: 'Error al crear empresa',
       };
     }
+  }
+
+  /** Tienda del profesional = su primera empresa activa (misma regla que usa user/search para el Marketplace). */
+  private findStoreOf(userId: number) {
+    return this.prisma.company.findFirst({
+      where: { owner_user_id: userId, is_active: true },
+      orderBy: { id: 'asc' },
+      select: { id: true, trade_name: true, description: true, logo_url: true },
+    });
+  }
+
+  /** GET company/my-store: la tienda del usuario del token (null si aún no la crea). */
+  async getMyStore(userId: number) {
+    const store = await this.findStoreOf(userId);
+    return { status: 'success', data: store };
+  }
+
+  /**
+   * PATCH company/my-store: crea o edita la tienda del usuario del token. Si no tiene empresa, crea una con la razón
+   * social = nombre comercial o su nombre (obligatoria en `companies`) y sus oficios. El logo en base64 se sube a
+   * Storage y la URL queda en `logo_url`.
+   */
+  async saveMyStore(userId: number, dto: SaveMyStoreDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, first_name: true, first_surname: true, professions: true },
+    });
+    if (!user) return { status: 'error', message: 'Usuario no encontrado', data: null };
+
+    const trade = dto.trade_name !== undefined ? dto.trade_name.trim() || null : undefined;
+    const description = dto.description !== undefined ? dto.description.trim() || null : undefined;
+    let store = await this.findStoreOf(userId);
+
+    if (!store) {
+      const personName = [user.first_name, user.first_surname].filter(Boolean).join(' ').trim() || 'Mi tienda';
+      const created = await this.prisma.company.create({
+        data: {
+          owner_user_id: userId,
+          legal_name: trade || personName,
+          trade_name: trade ?? null,
+          description: description ?? null,
+          catalog_enabled: true,
+          ...(Array.isArray(user.professions) ? { professions: user.professions as any } : {}),
+        },
+        select: { id: true, trade_name: true, description: true, logo_url: true },
+      });
+      await syncUserHasMultipleCompanies(this.prisma, userId);
+      store = created;
+    } else if (trade !== undefined || description !== undefined) {
+      store = await this.prisma.company.update({
+        where: { id: store.id },
+        data: {
+          ...(trade !== undefined ? { trade_name: trade } : {}),
+          ...(description !== undefined ? { description } : {}),
+          updated_at: new Date(),
+        },
+        select: { id: true, trade_name: true, description: true, logo_url: true },
+      });
+    }
+
+    if (dto.logo_base64?.trim()) {
+      try {
+        const url = await this.supabaseStorage.uploadCompanyPhoto(dto.logo_base64.trim(), store.id);
+        store = await this.prisma.company.update({
+          where: { id: store.id },
+          data: { logo_url: url, updated_at: new Date() },
+          select: { id: true, trade_name: true, description: true, logo_url: true },
+        });
+      } catch (error: any) {
+        this.logger.error('Error al subir logo de la tienda:', error);
+        return {
+          status: 'warning',
+          message: 'Se guardó la tienda, pero no se pudo subir el logo. Inténtalo de nuevo.',
+          data: store,
+        };
+      }
+    } else if (dto.remove_logo) {
+      store = await this.prisma.company.update({
+        where: { id: store.id },
+        data: { logo_url: null, updated_at: new Date() },
+        select: { id: true, trade_name: true, description: true, logo_url: true },
+      });
+    }
+
+    return { status: 'success', message: 'Tienda guardada', data: store };
   }
 
   async findAll() {

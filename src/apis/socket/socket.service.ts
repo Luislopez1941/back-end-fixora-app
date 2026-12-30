@@ -167,8 +167,22 @@ export class SocketService {
 
       console.log(`✅ Chats encontrados:`, chats.length);
 
+      // No leídos de TODOS los chats en una sola consulta agrupada (antes: una consulta por chat)
+      const unreadByChat = new Map<number, number>();
+      if (chats.length) {
+        const grouped = await this.prisma.message.groupBy({
+          by: ['chat_id'],
+          where: {
+            chat_id: { in: chats.map((c) => c.id) },
+            receiver_id: parseInt(userId), // SOLO mensajes recibidos por el usuario
+            message_status: { not: 'read' },
+          },
+          _count: { _all: true },
+        });
+        grouped.forEach((g) => unreadByChat.set(g.chat_id, g._count._all));
+      }
+
       // Formatear los datos para el frontend
-      console.log('🔄 Formateando chats...');
       const formattedChats = await Promise.all(
         chats.map(async (chat) => {
           const lastMessage = chat.messages[0] || null;
@@ -178,13 +192,7 @@ export class SocketService {
           // Calcular unread_count para este usuario en este chat
           // IMPORTANTE: Solo cuenta mensajes RECIBIDOS por el usuario (receiver_id = userId)
           // NO cuenta mensajes enviados por el usuario (issuer_id = userId)
-          const unreadCount = await this.calculateUnreadCount(
-            chat.id,
-            parseInt(userId),
-          );
-          console.log(
-            `  Chat ${chat.id}: unread_count = ${unreadCount} (solo mensajes RECIBIDOS por usuario ${userId}, NO cuenta mensajes ENVIADOS)`,
-          );
+          const unreadCount = unreadByChat.get(chat.id) ?? 0;
 
           // Si hay último mensaje, construir previousMessage con TODOS los campos necesarios
           let previousMessage: any = null;
@@ -544,33 +552,10 @@ export class SocketService {
   // Calcular el total de mensajes no leídos de TODOS los chats de un usuario
   async calculateTotalUnreadCount(userId: number): Promise<number> {
     try {
-      // Obtener todos los chats donde el usuario participa
-      const chats = await this.prisma.chat.findMany({
-        where: {
-          OR: [{ issuer_id: userId }, { receiver_id: userId }],
-        },
-        select: {
-          id: true,
-        },
-      });
-
-      // Si no hay chats, retornar 0
-      if (chats.length === 0) {
-        return 0;
-      }
-
-      // Extraer los IDs de los chats
-      const chatIds = chats.map((chat) => chat.id);
-
-      // Contar todos los mensajes no leídos de todos los chats en una sola consulta
-      // IMPORTANTE: Solo cuenta mensajes RECIBIDOS por el usuario (receiver_id = userId)
-      // NO cuenta mensajes enviados por el usuario (issuer_id = userId)
-      // Usar message_status como criterio principal (si es 'read', está leído)
+      // Un mensaje recibido por el usuario siempre es de un chat suyo: basta un solo conteo (índice receiver_id +
+      // message_status), sin buscar antes sus chats
       const totalUnread = await this.prisma.message.count({
         where: {
-          chat_id: {
-            in: chatIds,
-          },
           receiver_id: userId, // SOLO mensajes recibidos por el usuario
           message_status: { not: 'read' }, // Solo contar mensajes que NO están en estado 'read'
         },

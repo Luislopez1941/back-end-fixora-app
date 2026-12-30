@@ -9,6 +9,8 @@ import {
   Delete,
   Query,
   ValidationPipe,
+  BadRequestException,
+  ParseIntPipe,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -20,7 +22,10 @@ import {
 } from '@nestjs/swagger';
 import { UserService } from './user.service';
 import { CreateUserDto } from './dto/create-user.dto';
+import { CreateClientUserDto } from './dto/create-client-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { validate } from 'class-validator';
+import { plainToInstance } from 'class-transformer';
 import { SearchCustomersDto } from './dto/search-customers.dto';
 import { SearchCustomersPostDto } from './dto/search-customers-post.dto';
 import { GoogleMapsService } from '../google-maps/google-maps.service';
@@ -60,6 +65,54 @@ export class UserController {
     createUserDto: CreateUserDto,
   ): Promise<UserResponseDto> {
     return this.userService.createUser(createUserDto);
+  }
+
+  @Post('create-client')
+  @ApiOperation({
+    summary: 'Crear usuario cliente',
+    description:
+      'Crea un usuario de tipo cliente sin requerir ubicación ni profesiones.',
+  })
+  @ApiBody({ type: CreateClientUserDto })
+  @ApiResponse({
+    status: 201,
+    description: 'Usuario cliente creado exitosamente',
+    type: UserResponseDto,
+  })
+  @ApiResponse({ status: 400, description: 'Datos inválidos' })
+  async createClient(
+    @Body()
+    rawBody: unknown,
+  ): Promise<UserResponseDto> {
+    console.log('[DEBUG /user/create-client] Raw body:', JSON.stringify(rawBody, null, 2));
+
+    const dto = plainToInstance(CreateClientUserDto, rawBody);
+    const errors = await validate(dto);
+
+    if (errors.length > 0) {
+      const mapped = errors.map((e) => ({
+        property: e.property,
+        constraints: e.constraints,
+        value: e.value,
+      }));
+      console.error('[DEBUG /user/create-client] Validation errors:', JSON.stringify(mapped, null, 2));
+      throw new BadRequestException({
+        statusCode: 400,
+        message: 'Datos inválidos',
+        errors: mapped,
+      });
+    }
+
+    return this.userService.createClientUser(dto);
+  }
+
+  @Get('public-profile/:id')
+  @ApiOperation({
+    summary: 'Perfil público de un profesional (lo que ve un cliente)',
+    description: 'Solo datos públicos: sin correo, teléfono, DNI, ingresos, trabajos ni propuestas.',
+  })
+  getPublicProfile(@Param('id', ParseIntPipe) id: number) {
+    return this.userService.findPublicProfile(id);
   }
 
   @Get('get-user-by-id-my-profile/:type/:id')
@@ -106,7 +159,6 @@ export class UserController {
   async searchCustomersPost(
     @Body(ValidationPipe) searchParams: SearchCustomersPostDto,
   ): Promise<UserResponseDto> {
-    console.log('📥 [POST /user/search] Datos recibidos:', JSON.stringify(searchParams, null, 2));
     return this.userService.searchCustomersPost(searchParams);
   }
 
@@ -424,5 +476,33 @@ export class UserController {
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
   async fixStructuredLocation(@Param('id') id: string) {
     return this.userService.fixStructuredLocation(+id);
+  }
+
+  @Get('professional-stats/:userId')
+  @ApiOperation({
+    summary: 'Estadísticas del profesional',
+    description: 'Obtiene estadísticas de ingresos y trabajos del profesional',
+  })
+  @ApiQuery({ name: 'period', required: false, enum: ['day', 'week', 'month', 'year'] })
+  @ApiResponse({ status: 200, description: 'Estadísticas obtenidas exitosamente' })
+  async getProfessionalStats(
+    @Param('userId') userId: string,
+    @Query('period') period: 'day' | 'week' | 'month' | 'year' = 'month',
+  ) {
+    return this.userService.getProfessionalStats(+userId, period);
+  }
+
+  @Get('professional-transactions/:userId')
+  @ApiOperation({
+    summary: 'Transacciones del profesional',
+    description: 'Obtiene las transacciones recientes del profesional',
+  })
+  @ApiQuery({ name: 'limit', required: false, type: Number })
+  @ApiResponse({ status: 200, description: 'Transacciones obtenidas exitosamente' })
+  async getProfessionalTransactions(
+    @Param('userId') userId: string,
+    @Query('limit') limit: string = '10',
+  ) {
+    return this.userService.getProfessionalTransactions(+userId, +limit);
   }
 }

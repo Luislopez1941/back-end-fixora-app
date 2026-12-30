@@ -1,44 +1,45 @@
-import { Controller, Post, Param, Query } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
+import { Body, Controller, Delete, Get, HttpCode, Post, Req, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ErpIntegrationService } from './erp-integration.service';
+import { AppJwtGuard } from './app-jwt.guard';
+import { ConnectErpDto } from './dto/connect-erp.dto';
 
 @ApiTags('erp-integration')
+@ApiBearerAuth()
+@UseGuards(AppJwtGuard)
 @Controller('erp-integration')
 export class ErpIntegrationController {
   constructor(private readonly erpIntegrationService: ErpIntegrationService) {}
 
-  @Post('sync/:companyId')
-  @ApiOperation({ summary: 'Sync catalog from ERP to app (manual trigger)' })
-  @ApiResponse({ status: 200, description: 'Sync completed successfully' })
-  @ApiResponse({ status: 400, description: 'ERP integration not configured' })
-  async syncCatalog(
-    @Param('companyId') companyId: string,
-    @Query('branchId') branchId?: string,
-  ) {
-    const parsedBranchId = branchId ? parseInt(branchId, 10) : undefined;
-    const result = await this.erpIntegrationService.syncCatalogFromErp(
-      +companyId,
-      parsedBranchId,
-    );
-    return {
-      success: true,
-      message: 'Catalog synced from ERP',
-      result,
-    };
+  @Post('connect')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Vincular la cuenta con una empresa de Fixora ERP',
+    description:
+      'Valida el correo y contraseña del ERP. Si el usuario tiene varias empresas y no manda erpCompanyId, responde status "choose_company" con la lista.',
+  })
+  @ApiResponse({ status: 200, description: 'success | choose_company' })
+  connect(@Req() req: any, @Body() dto: ConnectErpDto) {
+    return this.erpIntegrationService.connect(Number(req.user.sub), dto);
   }
 
-  @Post('push/:companyId')
-  @ApiOperation({ summary: 'Push app catalog to ERP (scale up)' })
-  @ApiResponse({ status: 200, description: 'Catalog pushed to ERP successfully' })
-  @ApiResponse({ status: 400, description: 'ERP integration not configured' })
-  async pushCatalog(
-    @Param('companyId') companyId: string,
-  ) {
-    const result = await this.erpIntegrationService.pushCatalogToErp(+companyId);
-    return {
-      success: true,
-      message: 'Catalog pushed to ERP',
-      result,
-    };
+  @Get('connection')
+  @ApiOperation({ summary: 'Vínculo actual con Fixora ERP (null si no hay)' })
+  getConnection(@Req() req: any) {
+    return this.erpIntegrationService.getConnection(Number(req.user.sub));
+  }
+
+  @Delete('connection')
+  @ApiOperation({ summary: 'Desvincular de Fixora ERP (lo ya sincronizado se queda)' })
+  disconnect(@Req() req: any) {
+    return this.erpIntegrationService.disconnect(Number(req.user.sub));
+  }
+
+  @Post('sync')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Traer del ERP las categorías y productos publicados en la app' })
+  @ApiResponse({ status: 200, description: 'Resultado: creados, actualizados y desactivados' })
+  sync(@Req() req: any) {
+    return this.erpIntegrationService.syncForUser(Number(req.user.sub));
   }
 }

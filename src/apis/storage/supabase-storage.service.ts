@@ -1,6 +1,43 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import type * as SharpNs from 'sharp';
+
+/**
+ * sharp se carga bajo demanda: si el binario nativo no corresponde a la máquina
+ * (p. ej. node_modules instalado en otra arquitectura), el servidor arranca igual
+ * y las imágenes se suben en su formato original hasta reinstalar dependencias.
+ */
+let sharpLoader: (typeof SharpNs) | null | undefined;
+function loadSharp(): typeof SharpNs | null {
+  if (sharpLoader === undefined) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      sharpLoader = require('sharp');
+    } catch (error) {
+      sharpLoader = null;
+      new Logger('SupabaseStorageService').error(
+        `sharp no disponible, las imágenes NO se convertirán a WebP: ${error?.message}`,
+      );
+    }
+  }
+  return sharpLoader ?? null;
+}
+
+/** Lado máximo (px) de las imágenes guardadas: suficiente para pantallas retina sin pesar de más. */
+const MAX_IMAGE_SIDE = 1600;
+/** Calidad WebP: ~80 se ve igual que el original y pesa 25-35% menos que un JPEG. */
+const WEBP_QUALITY = 80;
+/** Nombres únicos por timestamp → el archivo nunca cambia, el CDN puede cachearlo 1 año. */
+const IMMUTABLE_CACHE_SECONDS = '31536000';
+/** Supabase nunca debe dejar colgada una petición (subir una foto grande tarda unos segundos, no minutos). */
+const SUPABASE_TIMEOUT_MS = 30_000;
+
+/** fetch con tiempo límite: si no responde a tiempo se cancela con error en lugar de quedarse esperando. */
+function fetchWithTimeout(ms: number): typeof fetch {
+  return (input: any, init?: any) =>
+    fetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(ms) });
+}
 
 @Injectable()
 export class SupabaseStorageService {
@@ -24,11 +61,82 @@ export class SupabaseStorageService {
     this.supabase = createClient(
       supabaseUrl,
       supabaseServiceKey || supabaseAnonKey,
+      { global: { fetch: fetchWithTimeout(SUPABASE_TIMEOUT_MS) } },
     );
     this.serviceKey = supabaseServiceKey;
   }
 
   private serviceKey?: string;
+
+  /** Buckets que ya sabemos que existen: evita pedir la lista a Supabase en cada subida. */
+  private readonly knownBuckets = new Set<string>();
+  /** Petición de listBuckets en curso, compartida si llegan varias subidas a la vez. */
+  private bucketsInFlight: Promise<string[]> | null = null;
+
+  private async fetchBucketNames(): Promise<string[]> {
+    if (!this.bucketsInFlight) {
+      this.bucketsInFlight = (async () => {
+        const { data: buckets, error } = await this.supabase.storage.listBuckets();
+        if (error) {
+          throw new Error(`Error al verificar buckets: ${error.message}`);
+        }
+        const names = (buckets ?? []).map((b) => b.name);
+        names.forEach((n) => this.knownBuckets.add(n));
+        return names;
+      })().finally(() => {
+        this.bucketsInFlight = null;
+      });
+    }
+    return this.bucketsInFlight;
+  }
+
+  /** Lanza si el bucket no existe. Solo consulta a Supabase la primera vez por bucket. */
+  private async assertBucketExists(bucket: string): Promise<void> {
+    if (this.knownBuckets.has(bucket)) return;
+    const names = await this.fetchBucketNames();
+    if (!names.includes(bucket)) {
+      this.logger.error(`Bucket '${bucket}' no encontrado. Buckets disponibles:`, names);
+      throw new Error(
+        `El bucket '${bucket}' no existe. Buckets disponibles: ${names.join(', ')}`,
+      );
+    }
+  }
+
+  /**
+   * Convierte cualquier imagen (jpg/png/gif/webp) a WebP, corrige la orientación EXIF,
+   * quita metadatos y limita el tamaño. Si sharp falla, devuelve el original para no
+   * romper la subida.
+   */
+  private async toOptimizedWebp(
+    input: Buffer,
+    imageType: string,
+  ): Promise<{ buffer: Buffer; contentType: string; extension: string }> {
+    try {
+      const sharp = loadSharp();
+      if (!sharp) throw new Error('sharp no disponible');
+      const animated = imageType.toLowerCase() === 'gif';
+      const output = await (sharp as any)(input, { animated, failOn: 'none' })
+        .rotate()
+        .resize({
+          width: MAX_IMAGE_SIDE,
+          height: MAX_IMAGE_SIDE,
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+        .webp({ quality: WEBP_QUALITY, effort: 4 })
+        .toBuffer();
+      return { buffer: output, contentType: 'image/webp', extension: 'webp' };
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo convertir a WebP (${imageType}), se sube el original: ${error?.message}`,
+      );
+      return {
+        buffer: input,
+        contentType: `image/${imageType}`,
+        extension: this.getFileExtension(imageType),
+      };
+    }
+  }
 
   /**
    * Convierte base64 a buffer y sube la imagen a Supabase Storage
@@ -53,10 +161,6 @@ export class SupabaseStorageService {
 
       // Extraer el tipo de imagen del base64
       const imageType = this.extractImageType(base64Data);
-      const fileExtension = this.getFileExtension(imageType);
-
-      // Generar nombre único para el archivo
-      const uniqueFileName = `${Date.now()}-${fileName}.${fileExtension}`;
 
       // Convertir base64 a buffer
       let buffer: Buffer;
@@ -70,34 +174,21 @@ export class SupabaseStorageService {
         throw new Error('Error al procesar los datos de la imagen');
       }
 
-      // Verificar que el bucket existe primero
-      this.logger.log(`Verificando bucket: ${bucket}`);
-      const { data: buckets, error: listError } =
-        await this.supabase.storage.listBuckets();
+      // Verificar el bucket (cacheado) y optimizar a WebP en paralelo
+      const [, optimized] = await Promise.all([
+        this.assertBucketExists(bucket),
+        this.toOptimizedWebp(buffer, imageType),
+      ]);
 
-      if (listError) {
-        this.logger.error('Error al listar buckets:', listError);
-        throw new Error(`Error al verificar buckets: ${listError.message}`);
-      }
-
-      const bucketExists = buckets.find((b) => b.name === bucket);
-      if (!bucketExists) {
-        this.logger.error(
-          `Bucket '${bucket}' no encontrado. Buckets disponibles:`,
-          buckets.map((b) => b.name),
-        );
-        throw new Error(
-          `El bucket '${bucket}' no existe. Buckets disponibles: ${buckets.map((b) => b.name).join(', ')}`,
-        );
-      }
-
-      this.logger.log(`Bucket '${bucket}' encontrado, subiendo imagen...`);
+      // Generar nombre único para el archivo
+      const uniqueFileName = `${Date.now()}-${fileName}.${optimized.extension}`;
 
       // Subir a Supabase Storage
       const { data, error } = await this.supabase.storage
         .from(bucket)
-        .upload(uniqueFileName, buffer, {
-          contentType: `image/${imageType}`,
+        .upload(uniqueFileName, optimized.buffer, {
+          contentType: optimized.contentType,
+          cacheControl: IMMUTABLE_CACHE_SECONDS,
           upsert: false,
         });
 
@@ -130,7 +221,9 @@ export class SupabaseStorageService {
         throw new Error('No se pudo obtener la URL pública de la imagen');
       }
 
-      this.logger.log(`Imagen subida exitosamente: ${uniqueFileName}`);
+      this.logger.log(
+        `Imagen subida: ${uniqueFileName} (${Math.round(buffer.length / 1024)}KB → ${Math.round(optimized.buffer.length / 1024)}KB)`,
+      );
       return urlData.publicUrl;
     } catch (error) {
       this.logger.error('Error en uploadImageFromBase64:', error);
@@ -190,62 +283,34 @@ export class SupabaseStorageService {
       throw new Error('No hay imágenes válidas para subir');
     }
 
-    // Verificar que el bucket existe primero
-    try {
-      const { data: buckets, error: listError } =
-        await this.supabase.storage.listBuckets();
+    // Verificar el bucket una sola vez (cacheado)
+    await this.assertBucketExists(bucket);
 
-      if (listError) {
-        this.logger.error('Error al listar buckets:', listError);
-        throw new Error(`Error al verificar buckets: ${listError.message}`);
-      }
-
-      const bucketExists = buckets.find((b) => b.name === bucket);
-      if (!bucketExists) {
-        this.logger.error(
-          `Bucket '${bucket}' no encontrado. Buckets disponibles:`,
-          buckets.map((b) => b.name),
-        );
-        throw new Error(
-          `El bucket '${bucket}' no existe. Buckets disponibles: ${buckets.map((b) => b.name).join(', ')}`,
-        );
-      }
-
-      this.logger.log(
-        `Bucket '${bucket}' encontrado, subiendo ${validImages.length} imágenes válidas...`,
-      );
-    } catch (error) {
-      this.logger.error('Error verificando bucket:', error);
-      throw error;
-    }
-
-    // Procesar imágenes con mejor manejo de errores
+    // Subir todas en paralelo (conserva el orden)
     const uploadResults: Array<{
       success: boolean;
       url?: string;
       error?: string;
       index: number;
-    }> = [];
-
-    for (let i = 0; i < validImages.length; i++) {
-      try {
-        this.logger.log(`Subiendo imagen ${i + 1}/${validImages.length}...`);
-        const url = await this.uploadImageFromBase64(
-          validImages[i],
-          `${fileNamePrefix}-${i}`,
-          bucket,
-        );
-        uploadResults.push({ success: true, url, index: i });
-        this.logger.log(`Imagen ${i + 1} subida exitosamente`);
-      } catch (error) {
-        this.logger.error(`Error subiendo imagen ${i + 1}:`, error);
-        uploadResults.push({
-          success: false,
-          error: error.message || 'Error desconocido',
-          index: i,
-        });
-      }
-    }
+    }> = await Promise.all(
+      validImages.map(async (img, i) => {
+        try {
+          const url = await this.uploadImageFromBase64(
+            img,
+            `${fileNamePrefix}-${i}`,
+            bucket,
+          );
+          return { success: true, url, index: i };
+        } catch (error) {
+          this.logger.error(`Error subiendo imagen ${i + 1}:`, error);
+          return {
+            success: false,
+            error: error?.message || 'Error desconocido',
+            index: i,
+          };
+        }
+      }),
+    );
 
     // Separar resultados exitosos y fallidos
     const successfulUploads = uploadResults.filter((result) => result.success);
@@ -444,27 +509,17 @@ export class SupabaseStorageService {
    * Asegura que un bucket existe, si no existe lo crea
    */
   async ensureBucketExists(bucketName: string): Promise<void> {
+    if (this.knownBuckets.has(bucketName)) return;
     try {
-      const { data: buckets, error: listError } =
-        await this.supabase.storage.listBuckets();
-
-      if (listError) {
-        this.logger.error('Error al listar buckets:', listError);
-        throw new Error(`Error al verificar buckets: ${listError.message}`);
-      }
-
-      const bucketExists = buckets.find((b) => b.name === bucketName);
-      if (bucketExists) {
-        this.logger.log(`Bucket '${bucketName}' ya existe`);
+      const names = await this.fetchBucketNames();
+      if (names.includes(bucketName)) {
         return;
       }
 
       // Crear el bucket si no existe
       this.logger.log(`Creando bucket '${bucketName}'...`);
-      const bucketData = await this.createBucketWithServiceKey(
-        bucketName,
-        true,
-      );
+      await this.createBucketWithServiceKey(bucketName, true);
+      this.knownBuckets.add(bucketName);
       this.logger.log(`Bucket '${bucketName}' creado exitosamente`);
     } catch (error) {
       this.logger.error(`Error asegurando bucket '${bucketName}':`, error);
@@ -696,7 +751,7 @@ export class SupabaseStorageService {
         );
       }
 
-      const response = await fetch(`${supabaseUrl}/storage/v1/bucket`, {
+      const response = await fetchWithTimeout(SUPABASE_TIMEOUT_MS)(`${supabaseUrl}/storage/v1/bucket`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${supabaseKey}`,
@@ -764,7 +819,7 @@ export class SupabaseStorageService {
       }
 
       // Crear el bucket usando la API REST de Supabase con service key
-      const response = await fetch(`${supabaseUrl}/storage/v1/bucket`, {
+      const response = await fetchWithTimeout(SUPABASE_TIMEOUT_MS)(`${supabaseUrl}/storage/v1/bucket`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${this.serviceKey}`,

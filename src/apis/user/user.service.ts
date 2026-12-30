@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CreateUserDto } from './dto/create-user.dto';
+import { CreateClientUserDto } from './dto/create-client-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { SearchCustomersDto } from './dto/search-customers.dto';
 import { SearchCustomersPostDto } from './dto/search-customers-post.dto';
@@ -24,6 +25,36 @@ import {
   syncCompanyHasMultipleBranches,
   syncUserHasMultipleCompanies,
 } from '../../prisma/sync-entity-flags';
+import { AppCacheService } from '../../common/cache/app-cache.service';
+
+/**
+ * Tienda del profesional (opcional): su primera empresa activa. Si le puso nombre comercial o logo, la app de
+ * clientes lo muestra en el Marketplace; si no, se usa el nombre de la persona. Las calificaciones siguen siendo las
+ * del profesional (no hay reseñas por tienda).
+ */
+const STORE_COMPANY_SELECT = {
+  where: { is_active: true },
+  orderBy: { id: 'asc' as const },
+  take: 1,
+  select: { id: true, trade_name: true, logo_url: true, description: true },
+};
+
+const toPublicStore = (
+  companies?: {
+    id: number;
+    trade_name: string | null;
+    logo_url: string | null;
+    description: string | null;
+  }[],
+) => {
+  const c = companies?.[0];
+  if (!c) return null;
+  const name = c.trade_name?.trim() || null;
+  const logo = c.logo_url && /^https?:\/\//i.test(c.logo_url) ? c.logo_url : null;
+  const description = c.description?.trim() || null;
+  if (!name && !logo && !description) return null;
+  return { company_id: c.id, name, logo_url: logo, description };
+};
 
 @Injectable()
 export class UserService {
@@ -32,7 +63,14 @@ export class UserService {
     private googleMaps: GoogleMapsService,
     private addressValidation: AddressValidationService,
     private supabaseStorage: SupabaseStorageService,
-  ) {}
+    private readonly cache: AppCacheService,
+  ) {
+    // Perfil público (lo ve cada cliente que abre un profesional): 60 s en caché,
+    // y se borra en cuanto el profesional edita su perfil o cambia su calificación
+    this.cache.cacheMethod(this, 'findPublicProfile', (id) => `public-profile:${id}`, 60);
+    this.cache.invalidateAfter(this, 'updateUser', (id) => [`public-profile:${id}`]);
+    this.cache.invalidateAfter(this, 'updateRating', (userId) => [`public-profile:${userId}`]);
+  }
 
   async createUser(createUserDto: CreateUserDto): Promise<UserResponseDto> {
     try {
@@ -472,6 +510,84 @@ export class UserService {
     }
   }
 
+  async createClientUser(
+    createClientUserDto: CreateClientUserDto,
+  ): Promise<UserResponseDto> {
+    try {
+      const existingUser = await this.prisma.user.findUnique({
+        where: { email: createClientUserDto.email },
+        select: { id: true },
+      });
+
+      if (existingUser) {
+        return {
+          status: 'warning',
+          message: 'El correo ya se encuentra registrado',
+        };
+      }
+
+      const salt = await bcrypt.genSalt(10);
+      const hashedPassword = await bcrypt.hash(
+        createClientUserDto.password,
+        salt,
+      );
+
+      const birthdateValue =
+        typeof createClientUserDto.birthdate === 'string' &&
+        createClientUserDto.birthdate.length > 0
+          ? new Date(createClientUserDto.birthdate)
+          : createClientUserDto.birthdate instanceof Date
+            ? createClientUserDto.birthdate
+            : undefined;
+
+      const user = await this.prisma.user.create({
+        data: {
+          first_name: createClientUserDto.first_name,
+          second_name: createClientUserDto.second_name,
+          first_surname: createClientUserDto.first_surname,
+          second_last_name: createClientUserDto.second_last_name,
+          country: createClientUserDto.country,
+          email: createClientUserDto.email,
+          password: hashedPassword,
+          phone: createClientUserDto.phone,
+          type_user: 'client',
+          ...(birthdateValue ? { birthdate: birthdateValue } : {}),
+        },
+        select: {
+          id: true,
+          first_name: true,
+          second_name: true,
+          first_surname: true,
+          second_last_name: true,
+          email: true,
+          phone: true,
+          type_user: true,
+          verified: true,
+        },
+      });
+
+      return {
+        status: 'success',
+        message: 'Usuario creado exitosamente',
+        data: { user },
+      };
+    } catch (error) {
+      console.error('Error en createClientUser:', error);
+      if (error instanceof Prisma.PrismaClientKnownRequestError) {
+        if (error.code === 'P2002') {
+          return {
+            status: 'warning',
+            message: 'El correo ya se encuentra registrado',
+          };
+        }
+      }
+      return {
+        status: 'error',
+        message: 'Error al crear el usuario',
+      };
+    }
+  }
+
   async getUserById(id: number): Promise<UserResponseDto> {
     try {
       const user = await this.prisma.user.findUnique({
@@ -538,39 +654,46 @@ export class UserService {
       const imageUpdates: any = {};
 
       // Procesar foto de perfil
-      if (
-        updateUserDto.profilePhoto &&
-        updateUserDto.profilePhoto.trim() !== ''
-      ) {
-        try {
-          const profilePhotoUrl = await this.supabaseStorage.uploadProfilePhoto(
-            updateUserDto.profilePhoto,
-            id,
-          );
-          imageUpdates.profilePhoto = profilePhotoUrl;
-        } catch (error) {
-          console.error('Error detallado al procesar foto de perfil:', error);
-          return {
-            status: 'error',
-            message: `Error al procesar la foto de perfil: ${error.message}`,
-          };
+      if (updateUserDto.profilePhoto !== undefined) {
+        if (updateUserDto.profilePhoto && updateUserDto.profilePhoto.trim() !== '') {
+          try {
+            const profilePhotoUrl = await this.supabaseStorage.uploadProfilePhoto(
+              updateUserDto.profilePhoto,
+              id,
+            );
+            imageUpdates.profilePhoto = profilePhotoUrl;
+          } catch (error) {
+            console.error('Error detallado al procesar foto de perfil:', error);
+            return {
+              status: 'error',
+              message: `Error al procesar la foto de perfil: ${error.message}`,
+            };
+          }
+        } else {
+          // String vacío o null = eliminar foto de perfil
+          imageUpdates.profilePhoto = null;
         }
       }
 
       // Procesar imagen de fondo
-      if (updateUserDto.background && updateUserDto.background.trim() !== '') {
-        try {
-          const backgroundUrl =
-            await this.supabaseStorage.uploadBackgroundImage(
-              updateUserDto.background,
-              id,
-            );
-          imageUpdates.background = backgroundUrl;
-        } catch (error) {
-          return {
-            status: 'error',
-            message: 'Error al procesar la imagen de fondo',
-          };
+      if (updateUserDto.background !== undefined) {
+        if (updateUserDto.background && updateUserDto.background.trim() !== '') {
+          try {
+            const backgroundUrl =
+              await this.supabaseStorage.uploadBackgroundImage(
+                updateUserDto.background,
+                id,
+              );
+            imageUpdates.background = backgroundUrl;
+          } catch (error) {
+            return {
+              status: 'error',
+              message: 'Error al procesar la imagen de fondo',
+            };
+          }
+        } else {
+          // String vacío o null = eliminar imagen de fondo
+          imageUpdates.background = null;
         }
       }
 
@@ -1075,166 +1198,112 @@ export class UserService {
       const { type, type_service, type_location, page = 1, id_user } =
         searchParams;
       const effectiveType = type?.trim() || 'get-all';
-      console.log(
-        '[searchCustomersPost] params =>',
-        JSON.stringify(searchParams, null, 2),
-      );
-      const pageSize = 10; // Aumentamos el tamaño de página para POST
+      const pageSize = 10;
       const offset = (page - 1) * pageSize;
+      // Empresas y sucursales no se paginan en la app: tope para que la respuesta no crezca sin límite
+      const maxCompanies = 50;
+
       const normalizeText = (value?: string) =>
         (value ?? '')
           .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[̀-ͯ]/g, '')
           .trim();
-
-      const whereCondition: any = {};
-
-      // Filtrar por tipo de usuario si es necesario
-      if (effectiveType === 'get-user') {
-        // Buscar trabajadores (profesionales)
-        whereCondition.type_user = 'worker';
-      }
-
-      // Agregar condición para profesiones si existe type_service (comentado temporalmente)
-      // if (type_service) {
-      //   // Usar consulta SQL raw para buscar en el JSON
-      //   whereCondition.professions = {
-      //     not: null
-      //   };
-      // }
-
-      if (
-        id_user !== undefined &&
-        id_user !== null &&
-        Number.isFinite(Number(id_user))
-      ) {
-        whereCondition.id = { not: Number(id_user) };
-      }
-
-      // Filtrar por ubicación usando place_id o descripción
-      if (type_location?.place_id) {
-        // Buscar por place_id exacto o por descripción que contenga "Cancún"
-        whereCondition.OR = [
-          { location_place_id: type_location.place_id },
-          { location_address: { contains: 'Cancún' } },
-        ];
-      }
-
-      const locationDescription = type_location?.description?.trim();
-      const locationDescriptionNormalized = normalizeText(
-        type_location?.description,
-      );
-      const locationMainText = type_location?.main_text?.trim();
-      const locationMainTextNormalized = normalizeText(
-        type_location?.main_text,
-      );
-
-      const companyLocationFilter = type_location?.place_id
-        ? {
-            OR: [
-              { location_place_id: type_location.place_id },
-              ...(locationDescription
-                ? [
-                    {
-                      location_address: {
-                        contains: locationDescription,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                  ]
-                : []),
-              ...(locationDescriptionNormalized &&
-              locationDescriptionNormalized.toLowerCase() !==
-                locationDescription?.toLowerCase()
-                ? [
-                    {
-                      location_address: {
-                        contains: locationDescriptionNormalized,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                  ]
-                : []),
-              ...(locationMainText
-                ? [
-                    {
-                      location_address: {
-                        contains: locationMainText,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                    {
-                      location_city: {
-                        contains: locationMainText,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                    {
-                      location_state: {
-                        contains: locationMainText,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                    {
-                      location_country: {
-                        contains: locationMainText,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                  ]
-                : []),
-              ...(locationMainTextNormalized &&
-              locationMainTextNormalized.toLowerCase() !==
-                locationMainText?.toLowerCase()
-                ? [
-                    {
-                      location_address: {
-                        contains: locationMainTextNormalized,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                    {
-                      location_city: {
-                        contains: locationMainTextNormalized,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                    {
-                      location_state: {
-                        contains: locationMainTextNormalized,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                    {
-                      location_country: {
-                        contains: locationMainTextNormalized,
-                        mode: 'insensitive' as const,
-                      },
-                    },
-                  ]
-                : []),
-            ],
-          }
-        : {};
-
-      const includeUsers =
-        effectiveType === 'get-user' || effectiveType === 'get-all';
-      const excludeCompaniesForViewer =
-        id_user !== undefined &&
-        id_user !== null &&
-        Number.isFinite(Number(id_user));
-      const includeCompanies =
-        !excludeCompaniesForViewer &&
-        (effectiveType === 'get-company' || effectiveType === 'get-all');
-      const includeBranches =
-        effectiveType === 'get-branch' || effectiveType === 'get-all';
-      console.log('[searchCustomersPost] include flags =>', {
-        includeUsers,
-        includeCompanies,
-        includeBranches,
+      const unique = (values: (string | undefined)[]) => {
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const v of values) {
+          const t = v?.trim();
+          if (!t) continue;
+          const key = t.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(t);
+        }
+        return out;
+      };
+      const ilike = (field: string, value: string) => ({
+        [field]: { contains: value, mode: 'insensitive' as const },
       });
 
-      // Consulta normal con todos los filtros
+      // Textos de ubicación sin duplicados (con y sin acentos)
+      const descriptionTerms = unique([
+        type_location?.description,
+        normalizeText(type_location?.description),
+      ]);
+      const mainTerms = unique([
+        type_location?.main_text,
+        normalizeText(type_location?.main_text),
+      ]);
+      const placeId = type_location?.place_id?.trim() || undefined;
+
+      /**
+       * Condición de ubicación: place_id exacto (índice B-tree) o texto parcial en dirección/ciudad/estado
+       * (índices trigram). Todas las columnas usadas tienen índice, así Postgres combina los índices en vez de
+       * leer la tabla completa.
+       */
+      const buildLocationOr = (fields: { address: string; city: string; state: string }) => {
+        const or: any[] = [];
+        if (placeId) or.push({ location_place_id: placeId });
+        for (const t of descriptionTerms) or.push(ilike(fields.address, t));
+        for (const t of mainTerms) {
+          or.push(ilike(fields.address, t), ilike(fields.city, t), ilike(fields.state, t));
+        }
+        return or;
+      };
+
+      /**
+       * Filtro por profesión dentro de la base (antes se hacía en JavaScript después de paginar: era lento y se
+       * perdían resultados). `array_contains` = operador `@>` de jsonb, usa el índice GIN de `professions`.
+       * El id puede estar guardado como número o como texto (FormData), se aceptan ambos.
+       */
+      const professionFilter =
+        type_service !== undefined && type_service !== null
+          ? {
+              OR: [
+                { professions: { array_contains: [{ id: Number(type_service) }] } },
+                { professions: { array_contains: [{ id: String(type_service) }] } },
+              ],
+            }
+          : null;
+
+      const hasViewer =
+        id_user !== undefined && id_user !== null && Number.isFinite(Number(id_user));
+
+      const userAnd: any[] = [];
+      if (effectiveType === 'get-user') userAnd.push({ type_user: 'worker' });
+      if (hasViewer) userAnd.push({ id: { not: Number(id_user) } });
+      if (type_location) {
+        const or = buildLocationOr({
+          address: 'location_address',
+          city: 'location_city',
+          state: 'location_state',
+        });
+        if (or.length > 0) userAnd.push({ OR: or });
+      }
+      if (professionFilter) userAnd.push(professionFilter);
+      const whereCondition = userAnd.length > 0 ? { AND: userAnd } : {};
+
+      const includeUsers = effectiveType === 'get-user' || effectiveType === 'get-all';
+      const includeCompanies =
+        !hasViewer && (effectiveType === 'get-company' || effectiveType === 'get-all');
+      const includeBranches = effectiveType === 'get-branch' || effectiveType === 'get-all';
+
+      // Igual que antes: empresas y sucursales solo se filtran por ubicación cuando hay place_id
+      const companyAnd: any[] = [];
+      const branchAnd: any[] = [];
+      if (placeId) {
+        companyAnd.push({
+          OR: buildLocationOr({ address: 'location_address', city: 'location_city', state: 'location_state' }),
+        });
+        branchAnd.push({
+          OR: buildLocationOr({ address: 'address', city: 'location_city', state: 'location_state' }),
+        });
+      }
+      if (professionFilter) {
+        companyAnd.push(professionFilter);
+        branchAnd.push(professionFilter);
+      }
+
       const [users, total, companies, branches] = await Promise.all([
         includeUsers
           ? this.prisma.user.findMany({
@@ -1261,26 +1330,21 @@ export class UserService {
                 location_lat: true,
                 location_lng: true,
                 location_place_id: true,
+                location_city: true,
                 profilePhoto: true,
+                // Tienda (opcional) para el Marketplace de la app de clientes
+                ownedCompanies: STORE_COMPANY_SELECT,
               },
             })
           : Promise.resolve([] as any[]),
         includeUsers
-          ? this.prisma.user.count({
-              where: whereCondition,
-            })
+          ? this.prisma.user.count({ where: whereCondition })
           : Promise.resolve(0),
         includeCompanies
           ? this.prisma.company.findMany({
-              where: {
-                is_active: true,
-                AND: [
-                  ...((companyLocationFilter as any).OR
-                    ? [companyLocationFilter]
-                    : []),
-                ],
-              },
+              where: { is_active: true, AND: companyAnd },
               orderBy: { id: 'asc' },
+              take: maxCompanies,
               select: {
                 id: true,
                 legal_name: true,
@@ -1307,104 +1371,9 @@ export class UserService {
           : Promise.resolve([] as any[]),
         includeBranches
           ? this.prisma.companyBranch.findMany({
-              where: {
-                is_active: true,
-                company: {
-                  is_active: true,
-                },
-                AND: [
-                  ...(type_location?.place_id
-                    ? [
-                        {
-                          OR: [
-                            { location_place_id: type_location.place_id },
-                            ...(locationDescription
-                              ? [
-                                  {
-                                    address: {
-                                      contains: locationDescription,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                ]
-                              : []),
-                            ...(locationDescriptionNormalized &&
-                            locationDescriptionNormalized.toLowerCase() !==
-                              locationDescription?.toLowerCase()
-                              ? [
-                                  {
-                                    address: {
-                                      contains: locationDescriptionNormalized,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                ]
-                              : []),
-                            ...(locationMainText
-                              ? [
-                                  {
-                                    address: {
-                                      contains: locationMainText,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                  {
-                                    location_city: {
-                                      contains: locationMainText,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                  {
-                                    location_state: {
-                                      contains: locationMainText,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                  {
-                                    location_country: {
-                                      contains: locationMainText,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                ]
-                              : []),
-                            ...(locationMainTextNormalized &&
-                            locationMainTextNormalized.toLowerCase() !==
-                              locationMainText?.toLowerCase()
-                              ? [
-                                  {
-                                    address: {
-                                      contains: locationMainTextNormalized,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                  {
-                                    location_city: {
-                                      contains: locationMainTextNormalized,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                  {
-                                    location_state: {
-                                      contains: locationMainTextNormalized,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                  {
-                                    location_country: {
-                                      contains: locationMainTextNormalized,
-                                      mode: 'insensitive' as const,
-                                    },
-                                  },
-                                ]
-                              : []),
-                          ],
-                        },
-                      ]
-                    : []),
-                ],
-              },
+              where: { is_active: true, company: { is_active: true }, AND: branchAnd },
               orderBy: { id: 'asc' },
+              take: maxCompanies,
               select: {
                 id: true,
                 company_id: true,
@@ -1434,90 +1403,15 @@ export class UserService {
             })
           : Promise.resolve([] as any[]),
       ]);
-      console.log('[searchCustomersPost] raw counts =>', {
-        users: users.length,
-        companies: companies.length,
-        branches: branches.length,
-      });
 
-      // Filtrar por profesiones en JavaScript si es necesario
-      let filteredUsers = users;
-      if (type_service) {
-        // type_service es el id de la profesión directamente
-        filteredUsers = users.filter((user) => {
-          if (!user.professions || !Array.isArray(user.professions)) {
-            return false;
-          }
-          return user.professions.some(
-            (prof) =>
-              prof && typeof prof === 'object' && prof.id === type_service,
-          );
-        });
-      }
-
-      let filteredCompanies = companies;
-      if (type_service !== undefined) {
-        filteredCompanies = companies.filter((company: any) => {
-          if (!company.professions || !Array.isArray(company.professions)) {
-            return false;
-          }
-          return company.professions.some(
-            (prof: any) =>
-              prof &&
-              typeof prof === 'object' &&
-              (prof.id === type_service ||
-                String(prof.id) === String(type_service)),
-          );
-        });
-      }
-      console.log('[searchCustomersPost] company filters =>', {
-        type_service,
-        before: companies.length,
-        after: filteredCompanies.length,
-        sample: filteredCompanies.slice(0, 3).map((c: any) => ({
-          id: c.id,
-          legal_name: c.legal_name,
-          location_place_id: c.location_place_id,
-          professions: c.professions,
-        })),
-      });
-
-      let filteredBranches = branches;
-      if (type_service !== undefined) {
-        filteredBranches = branches.filter((branch: any) => {
-          if (!branch.professions || !Array.isArray(branch.professions)) {
-            return false;
-          }
-          return branch.professions.some(
-            (prof: any) =>
-              prof &&
-              typeof prof === 'object' &&
-              (prof.id === type_service ||
-                String(prof.id) === String(type_service)),
-          );
-        });
-      }
-
-      const usersWithType = filteredUsers.map((user) => ({
+      const usersWithType = users.map(({ ownedCompanies, ...user }: any) => ({
         ...user,
+        store: toPublicStore(ownedCompanies),
         type_object: 'user',
       }));
-
-      const companiesWithType = filteredCompanies.map((company: any) => ({
-        ...company,
-        type_object: 'company',
-      }));
-
-      const branchesWithType = filteredBranches.map((branch) => ({
-        ...branch,
-        type_object: 'branch',
-      }));
-
-      const objects = [
-        ...usersWithType,
-        ...companiesWithType,
-        ...branchesWithType,
-      ];
+      const companiesWithType = companies.map((company: any) => ({ ...company, type_object: 'company' }));
+      const branchesWithType = branches.map((branch: any) => ({ ...branch, type_object: 'branch' }));
+      const objects = [...usersWithType, ...companiesWithType, ...branchesWithType];
 
       return {
         status: 'success',
@@ -1530,8 +1424,8 @@ export class UserService {
           pagination: {
             page,
             pageSize,
-            total: filteredUsers.length,
-            totalPages: Math.ceil(filteredUsers.length / pageSize),
+            total,
+            totalPages: Math.ceil(total / pageSize),
           },
           searchParams: {
             type,
@@ -1595,6 +1489,48 @@ export class UserService {
         data: null,
       };
     }
+  }
+
+  /** Perfil público de un profesional para la app de clientes: solo lo que la pantalla muestra (una consulta). */
+  async findPublicProfile(id: number) {
+    const user = await this.prisma.user.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        type_user: true,
+        first_name: true,
+        first_surname: true,
+        second_last_name: true,
+        profilePhoto: true,
+        background: true,
+        workPhotos: true,
+        description: true,
+        professions: true,
+        verified: true,
+        rating: true,
+        reviewsCount: true,
+        completed_works: true,
+        finished_works: true,
+        paid_jobs: true,
+        send_proposal_enabled: true,
+        catalog_enabled: true,
+        calendar_enabled: true,
+        calendar: true,
+        work_schedule: true,
+        individual_service_delivery_mode: true,
+        work_location: true,
+        work_location_status: true,
+        location_city: true,
+        location_state: true,
+        ownedCompanies: STORE_COMPANY_SELECT,
+      },
+    });
+    if (!user) return { status: 'error', message: 'Usuario no encontrado', data: null };
+    const { ownedCompanies, ...rest } = user;
+    return {
+      status: 'success',
+      data: { ...rest, professions: user.professions || [], store: toPublicStore(ownedCompanies) },
+    };
   }
 
   async findUserWithReviewsAndProposals(id: number) {
@@ -1748,42 +1684,35 @@ export class UserService {
         };
       }
 
-      // Buscar job proposals relacionadas con las reviews del usuario
-      const reviewsWithProposals = await Promise.all(
-        user.reviews.map(async (review) => {
-          let proposal: any = null;
-
-          if (review.job_id) {
-            proposal = await this.prisma.jobProposal.findFirst({
-              where: {
-                id: review.job_id,
-              },
-              include: {
-                user: {
-                  select: {
-                    id: true,
-                    first_name: true,
-                    first_surname: true,
-                    profilePhoto: true,
-                  },
-                },
-                message: {
-                  select: {
-                    id: true,
-                    message: true,
-                    created_at: true,
-                  },
+      // Propuestas ligadas a las reseñas en UNA consulta (antes era una consulta por reseña)
+      const reviewJobIds = [...new Set(user.reviews.map((r) => r.job_id).filter((id): id is number => id != null))];
+      const reviewProposals = reviewJobIds.length
+        ? await this.prisma.jobProposal.findMany({
+            where: { id: { in: reviewJobIds } },
+            include: {
+              user: {
+                select: {
+                  id: true,
+                  first_name: true,
+                  first_surname: true,
+                  profilePhoto: true,
                 },
               },
-            });
-          }
-
-          return {
-            ...review,
-            proposal,
-          };
-        }),
-      );
+              message: {
+                select: {
+                  id: true,
+                  message: true,
+                  created_at: true,
+                },
+              },
+            },
+          })
+        : [];
+      const proposalById = new Map(reviewProposals.map((p) => [p.id, p]));
+      const reviewsWithProposals = user.reviews.map((review) => ({
+        ...review,
+        proposal: review.job_id ? proposalById.get(review.job_id) ?? null : null,
+      }));
 
       const normalizedUser = {
         ...user,
@@ -1804,5 +1733,113 @@ export class UserService {
         data: null,
       };
     }
+  }
+
+  /**
+   * Obtiene estadísticas de ingresos y trabajos del profesional
+   */
+  async getProfessionalStats(userId: number, period: 'day' | 'week' | 'month' | 'year') {
+    const now = new Date();
+    let startDate: Date;
+
+    switch (period) {
+      case 'day':
+        startDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        break;
+      case 'week':
+        const dayOfWeek = now.getDay();
+        startDate = new Date(now);
+        startDate.setDate(now.getDate() - dayOfWeek);
+        startDate.setHours(0, 0, 0, 0);
+        break;
+      case 'month':
+        startDate = new Date(now.getFullYear(), now.getMonth(), 1);
+        break;
+      case 'year':
+        startDate = new Date(now.getFullYear(), 0, 1);
+        break;
+    }
+
+    // Sumas en la base de datos (antes se traían todos los trabajos del periodo y se sumaban en JavaScript).
+    // Las tres consultas van en paralelo y usan el índice (worker_id, completed_at) / (receiver_id, status, date).
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const [periodAgg, todayAgg, pendingJobs] = await Promise.all([
+      this.prisma.completedWork.aggregate({
+        where: { worker_id: userId, completed_at: { gte: startDate } },
+        _sum: { total_amount: true },
+        _count: { _all: true },
+      }),
+      this.prisma.completedWork.aggregate({
+        where: { worker_id: userId, completed_at: { gte: todayStart } },
+        _sum: { total_amount: true },
+      }),
+      // Trabajos pendientes (próximas citas)
+      this.prisma.reservation.count({
+        where: {
+          receiver_id: userId,
+          status: { in: ['pending', 'confirmed'] },
+        },
+      }),
+    ]);
+
+    const totalIncome = Number(periodAgg._sum.total_amount ?? 0);
+    const completedJobs = periodAgg._count._all;
+    const averageJobValue = completedJobs > 0 ? totalIncome / completedJobs : 0;
+    const todayIncome = Number(todayAgg._sum.total_amount ?? 0);
+
+    return {
+      status: 'success',
+      data: {
+        totalIncome,
+        todayIncome,
+        completedJobs,
+        pendingJobs,
+        averageJobValue,
+      },
+    };
+  }
+
+  /**
+   * Obtiene las transacciones recientes del profesional
+   */
+  async getProfessionalTransactions(userId: number, limit: number = 10) {
+    const completedWorks = await this.prisma.completedWork.findMany({
+      where: {
+        worker_id: userId,
+      },
+      include: {
+        client: {
+          select: {
+            id: true,
+            first_name: true,
+            first_surname: true,
+          },
+        },
+        reservation: {
+          select: {
+            id: true,
+            status: true,
+          },
+        },
+      },
+      orderBy: {
+        completed_at: 'desc',
+      },
+      take: limit,
+    });
+
+    const transactions = completedWorks.map(work => ({
+      id: work.id,
+      client: `${work.client.first_name} ${work.client.first_surname || ''}`.trim(),
+      amount: Number(work.total_amount),
+      date: work.completed_at.toISOString(),
+      status: 'completed',
+      serviceName: work.service_name,
+    }));
+
+    return {
+      status: 'success',
+      data: transactions,
+    };
   }
 }

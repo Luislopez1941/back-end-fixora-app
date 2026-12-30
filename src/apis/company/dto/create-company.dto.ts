@@ -3,6 +3,7 @@ import { CompanyType, IndustryCode } from '@prisma/client';
 import {
   IsBoolean,
   IsEnum,
+  IsInt,
   IsOptional,
   IsString,
   MaxLength,
@@ -10,6 +11,8 @@ import {
 
 export class CreateCompanyDto {
   @ApiProperty({ example: 1 })
+  // Sin un validador, la ValidationPipe global (forbidNonWhitelisted) rechazaba este campo obligatorio
+  @IsInt()
   owner_user_id: number;
 
   @ApiProperty({ example: 'Servicios del Norte SA de CV' })

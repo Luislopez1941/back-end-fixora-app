@@ -2,7 +2,10 @@
 // learn more about it in the docs: https://pris.ly/d/prisma-schema
 
 generator client {
-  provider = "prisma-client-js"
+  provider        = "prisma-client-js"
+  /// Carga las relaciones (include) con JOIN en una sola consulta en vez de una consulta por relación: con la base
+  /// en la nube cada ida y vuelta cuesta ~0.4 s, así que reduce mucho el tiempo de los listados.
+  previewFeatures = ["relationJoins"]
 }
 
 datasource db {
@@ -59,18 +62,9 @@ enum MessageStatus {
 }
 
 enum ProposalStatus {
-  active
-  canceled
-  accepted
-  finished_work
-  completed_work
-  payment_completed
-  confirmed_payment
-  payment_pending
-  payment_failed
-  payment_refunded
-  payment_expired
-  payment_cancelled
+  active // Propuesta activa, esperando respuesta
+  accepted // Propuesta aceptada, trabajo creado
+  canceled // Propuesta cancelada
 }
 
 enum ReservationStatus {
@@ -84,6 +78,8 @@ enum ReservationStatus {
   cancelled
   completed
   rejected
+  no_show
+  service_failed
 }
 
 /// Ciclo de una venta (servicio/producto cobrado o anulado).
@@ -125,6 +121,7 @@ enum NotificationType {
   proposal_accepted
   proposal_rejected
   proposal_cancelled
+  proposal_updated
   job_assigned
   job_completed
   job_cancelled
@@ -137,6 +134,7 @@ enum NotificationType {
   appointment_cancelled
   payment_received
   payment_failed
+  service_completed
   system
 }
 
@@ -154,6 +152,12 @@ enum CatalogPromotionScope {
 enum CatalogItemType {
   service
   article
+}
+
+enum LoyaltyRewardType {
+  free_visit
+  discount_percent
+  discount_fixed
 }
 
 enum CompanyType {
@@ -294,7 +298,24 @@ model User {
   salesAsCustomer                Sale[]                         @relation("SaleCustomer")
   salesAsSeller                  Sale[]                         @relation("SaleSeller")
   createdWorkExtraItems          WorkExtraItem[]                @relation("WorkExtraItemCreator")
+  loyaltyPrograms                LoyaltyProgram[]               @relation("LoyaltyProgramOwner")
+  /// Monedero (saldo en pesos, separado de puntos/fidelidad)
+  wallet                         Wallet?                        @relation("UserWallet")
+  loyaltyProgress                LoyaltyProgress[]              @relation("LoyaltyProgressClient")
+  completedWorksAsWorker         CompletedWork[]                @relation("CompletedWorkWorker")
+  erpConnection                  ErpConnection?                 @relation("ErpConnectionOwner")
+  completedWorksAsClient         CompletedWork[]                @relation("CompletedWorkClient")
+  serviceReviewsAsWorker         ServiceReview[]                @relation("ServiceReviewWorker")
+  serviceReviewsAsClient         ServiceReview[]                @relation("ServiceReviewClient")
 
+  // Búsqueda de profesionales (prisma/search_performance_indexes.sql)
+  inventoryMovements InventoryMovement[] @relation("InventoryMovementUser")
+  @@index([type_user, id])
+  @@index([location_place_id])
+  @@index([professions(ops: JsonbPathOps)], type: Gin)
+  @@index([location_city(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([location_state(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([location_address(ops: raw("gin_trgm_ops"))], type: Gin)
   @@map("users")
 }
 
@@ -361,10 +382,12 @@ model Company {
   personnelTransfersTo           PersonnelTransfer[]            @relation("PersonnelTransferToCompany")
   sales                          Sale[]
 
+  inventoryWarehouses InventoryWarehouse[]
   @@unique([tax_id])
   @@index([owner_user_id])
   @@index([type, is_active])
   @@index([location_place_id])
+  @@index([professions(ops: JsonbPathOps)], type: Gin)
   @@map("companies")
 }
 
@@ -413,8 +436,11 @@ model CompanyBranch {
   personnelTransfersTo           PersonnelTransfer[]            @relation("PersonnelTransferToBranch")
   sales                          Sale[]
 
+  inventoryWarehouses InventoryWarehouse[]
   @@unique([company_id, code])
   @@index([company_id, is_active])
+  @@index([location_place_id])
+  @@index([professions(ops: JsonbPathOps)], type: Gin)
   @@map("company_branches")
 }
 
@@ -584,7 +610,16 @@ model Job {
   professions Json
   images      Json?
 
+  // Visibilidad y asignación
+  is_private               Boolean @default(false) // false = público, true = privado (desde propuesta)
+  assigned_professional_id Int? // ID del profesional asignado (solo para trabajos privados)
+
   price          String   @db.VarChar(255)
+  price_range    Boolean  @default(false) // false = precio fijo, true = rango
+  /// Mínimo y máximo numéricos de `price` ("500" o "500-1500"). Los llena un trigger de Postgres al guardar
+  /// (prisma/job_price_numeric.sql); no se escriben desde el código.
+  price_min      Decimal? @db.Decimal(14, 2)
+  price_max      Decimal? @db.Decimal(14, 2)
   proposalsCount Int      @default(0)
   postedTime     DateTime @default(now())
   viewsCount     Int      @default(0)
@@ -621,9 +656,23 @@ model Job {
   user User @relation(fields: [id_user], references: [id], onDelete: Cascade)
 
   // Relaciones inversas
-  notifications Notification[]
+  notifications  Notification[]
   workExtraItems WorkExtraItem[]
 
+  // Índices de rendimiento (prisma/performance_indexes.sql)
+  @@index([assigned_professional_id, status])
+  @@index([id_user, created_at])
+  @@index([issuer_id])
+  @@index([receiver_id])
+  @@index([status, created_at])
+  // Búsqueda de trabajos (prisma/search_performance_indexes.sql)
+  @@index([location_place_id])
+  @@index([professions(ops: JsonbPathOps)], type: Gin)
+  @@index([title(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([category(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([location_city(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@index([price_min])
+  @@index([price_max])
   @@map("jobs")
 }
 
@@ -650,6 +699,9 @@ model Chat {
   // Relaciones inversas
   messages Message[]
 
+  // Índices de rendimiento (prisma/performance_indexes.sql)
+  @@index([issuer_id, updated_at])
+  @@index([receiver_id, updated_at])
   @@map("chats")
 }
 
@@ -679,45 +731,54 @@ model Message {
   // Relaciones inversas
   proposal JobProposal?
 
+  // Índices de rendimiento (prisma/performance_indexes.sql)
+  @@index([chat_id, created_at])
+  @@index([receiver_id, message_status])
+  @@index([issuer_id])
   @@map("messages")
 }
 
 model JobProposal {
-  id                     Int            @id @default(autoincrement())
-  message_id             Int            @unique
-  user_id                Int
-  issuer_id              Int
-  receiver_id            Int
-  title                  String
-  description            String?        @db.Text
-  images                 Json?
-  status                 ProposalStatus @default(active)
-  created_at             DateTime       @default(now())
-  updated_at             DateTime       @default(now())
-  rating_status_reviwer  Boolean        @default(false)
-  rating_status_receiver Boolean        @default(false)
-  review_status_reviewer Boolean        @default(false)
-  review_status_receiver Boolean        @default(false)
-  rating_reviewer        Int? // Calificación de 1 a 5
-  rating_receiver        Int? // Calificación de 1 a 5
+  id          Int            @id @default(autoincrement())
+  message_id  Int            @unique
+  job_id      Int? // ID del trabajo relacionado
+  user_id     Int
+  issuer_id   Int
+  receiver_id Int
+  title       String
+  description String?        @db.Text
+  images      Json?
+  status      ProposalStatus @default(active) // Solo: active, accepted, canceled
+  created_at  DateTime       @default(now())
+  updated_at  DateTime       @default(now())
 
-  //////////////////////Precio Total///////////////////////////
-  price_total             Int? // Precio total en centavos (ej: 150000 = $1500.00)
-  currency                String? @default("MXN") @db.VarChar(3) // Código de moneda (MXN, USD, EUR, etc.)
-  accepts_payment_methods Json? // Métodos de pago aceptados
+  // Precio
+  price_total Int? // Precio total (ej: 1500)
+  currency    String? @default("MXN") @db.VarChar(3)
 
+  // Ubicación
   location_address String? @db.Text
   location_lat     Float?
   location_lng     Float?
-  location_note    String? @db.Text
+
+  // Turno de negociación: quién fue el último en editar/enviar la propuesta
+  last_editor_id Int?
 
   // Relaciones
   message Message @relation(fields: [message_id], references: [id])
   user    User    @relation(fields: [user_id], references: [id])
 
   // Relaciones inversas
-  notifications Notification[]
+  notifications  Notification[]
   workExtraItems WorkExtraItem[]
+
+  // Índices de rendimiento (prisma/performance_indexes.sql)
+  @@index([receiver_id, status])
+  @@index([issuer_id, status])
+  @@index([job_id])
+  // Ingresos del profesional por periodo
+  @@index([receiver_id, status, updated_at])
+  @@index([issuer_id, status, updated_at])
 }
 
 model Review {
@@ -733,6 +794,8 @@ model Review {
   user User @relation("ReviewUser", fields: [user_id], references: [id], onDelete: Cascade)
 
   @@unique([user_id, job_id], name: "unique_review_per_user_job")
+  // Índices de rendimiento (prisma/performance_indexes.sql)
+  @@index([user_review_id])
   @@map("reviews")
 }
 
@@ -747,30 +810,30 @@ model Location {
 }
 
 model Reservation {
-  id                     Int               @id @default(autoincrement())
-  issuer_id              Int // Usuario que hace la reservación (cliente)
-  receiver_id            Int // Usuario que recibe la reservación (trabajador)
-  personnel_id           Int? // Personal asignado a la cita (opcional)
-  catalog_item_id        Int? // Servicio/producto seleccionado desde catálogo (opcional)
+  id                        Int               @id @default(autoincrement())
+  issuer_id                 Int // Usuario que hace la reservación (cliente)
+  receiver_id               Int // Usuario que recibe la reservación (trabajador)
+  personnel_id              Int? // Personal asignado a la cita (opcional)
+  catalog_item_id           Int? // Servicio/producto seleccionado desde catálogo (opcional)
   /// Snapshot JSON del ítem seleccionado al momento de agendar: { id, name, price, currency, ... }
-  selected_item_snapshot Json?
-  payment_method_type_id Int?
+  selected_item_snapshot    Json?
+  payment_method_type_id    Int?
   /// Moneda de pago para esta cita (ej: MXN, USD).
-  payment_currency       String?           @db.VarChar(8)
+  payment_currency          String?           @db.VarChar(8)
   /// Snapshot JSON de pago (ej: { method_id, method_name, amount, currency, notes }).
-  payment_snapshot       Json?
-  date                   DateTime // Fecha de la reservación
-  start_time             String            @db.VarChar(10) // Hora de inicio (ej: "09:00")
-  end_time               String            @db.VarChar(10) // Hora de fin (ej: "10:00")
-  status                 ReservationStatus @default(pending)
-  service_delivery_mode  String?           @db.VarChar(100) // home | on_site | both (opcional)
+  payment_snapshot          Json?
+  date                      DateTime // Fecha de la reservación
+  start_time                String            @db.VarChar(10) // Hora de inicio (ej: "09:00")
+  end_time                  String            @db.VarChar(10) // Hora de fin (ej: "10:00")
+  status                    ReservationStatus @default(pending)
+  service_delivery_mode     String?           @db.VarChar(100) // home | on_site | both (opcional)
   /// Ubicación elegida al agendar (domicilio): { latitude, longitude, address?, note? }
   service_location_snapshot Json?
-  notes                  String?           @db.Text // Notas adicionales de la reservación
+  notes                     String?           @db.Text // Notas adicionales de la reservación
   /// Asistencia en vivo: { client?: { action, at, delay_minutes?, note? }, provider?: { ... } }
-  attendance_snapshot    Json?
-  created_at             DateTime          @default(now())
-  updated_at             DateTime          @default(now())
+  attendance_snapshot       Json?
+  created_at                DateTime          @default(now())
+  updated_at                DateTime          @default(now())
 
   // Relaciones
   issuer            User               @relation("ReservationIssuer", fields: [issuer_id], references: [id], onDelete: Cascade)
@@ -780,10 +843,17 @@ model Reservation {
   paymentMethodType PaymentMethodType? @relation(fields: [payment_method_type_id], references: [id], onDelete: SetNull)
   sales             Sale[]
   workExtraItems    WorkExtraItem[]
+  completedWork     CompletedWork?
+  serviceReview     ServiceReview?
 
   @@index([personnel_id])
   @@index([catalog_item_id])
   @@index([payment_method_type_id])
+  // Índices de rendimiento (prisma/performance_indexes.sql)
+  @@index([receiver_id, status, date])
+  @@index([issuer_id, status, date])
+  @@index([receiver_id, date])
+  @@index([issuer_id, date])
   @@map("reservations")
 }
 
@@ -824,12 +894,17 @@ model Sale {
   lines             SaleLine[]
   invoice           Invoice?
 
+  inventoryMovements InventoryMovement[]
   @@index([customer_user_id, status])
   @@index([seller_user_id, status])
   @@index([company_id, status])
   @@index([branch_id, status])
   @@index([reservation_id])
   @@index([status, created_at])
+  // Ingresos / ventas por usuario ordenadas por fecha
+  @@index([seller_user_id, created_at])
+  @@index([seller_user_id, status, created_at])
+  @@index([customer_user_id, created_at])
   @@map("sales")
 }
 
@@ -860,28 +935,28 @@ model SaleLine {
 
 /// Material, producto o requerimiento extra agregado por el profesional (cita, trabajo o propuesta).
 model WorkExtraItem {
-  id                 Int                  @id @default(autoincrement())
+  id                 Int                 @id @default(autoincrement())
   source_type        WorkExtraSourceType
   job_id             Int?
   reservation_id     Int?
   proposal_id        Int?
-  title              String               @db.VarChar(255)
-  description        String?              @db.Text
-  unit_price         Decimal              @db.Decimal(12, 2)
-  quantity           Decimal              @default(1) @db.Decimal(10, 3)
-  currency           String               @default("MXN") @db.VarChar(8)
-  photo_url          String?              @db.Text
+  title              String              @db.VarChar(255)
+  description        String?             @db.Text
+  unit_price         Decimal             @db.Decimal(12, 2)
+  quantity           Decimal             @default(1) @db.Decimal(10, 3)
+  currency           String              @default("MXN") @db.VarChar(8)
+  photo_url          String?             @db.Text
   /// Quién compra el material: provider (profesional) o client (cliente lo paga en la venta).
-  purchased_by       WorkExtraPurchaser   @default(client)
+  purchased_by       WorkExtraPurchaser  @default(client)
   created_by_user_id Int
-  sort_order         Int                  @default(0)
-  created_at         DateTime             @default(now())
-  updated_at         DateTime             @default(now())
+  sort_order         Int                 @default(0)
+  created_at         DateTime            @default(now())
+  updated_at         DateTime            @default(now())
 
-  job         Job?          @relation(fields: [job_id], references: [id], onDelete: Cascade)
-  reservation Reservation?  @relation(fields: [reservation_id], references: [id], onDelete: Cascade)
-  proposal    JobProposal?  @relation(fields: [proposal_id], references: [id], onDelete: Cascade)
-  createdBy   User          @relation("WorkExtraItemCreator", fields: [created_by_user_id], references: [id], onDelete: Restrict)
+  job         Job?         @relation(fields: [job_id], references: [id], onDelete: Cascade)
+  reservation Reservation? @relation(fields: [reservation_id], references: [id], onDelete: Cascade)
+  proposal    JobProposal? @relation(fields: [proposal_id], references: [id], onDelete: Cascade)
+  createdBy   User         @relation("WorkExtraItemCreator", fields: [created_by_user_id], references: [id], onDelete: Restrict)
 
   @@index([job_id, sort_order])
   @@index([reservation_id, sort_order])
@@ -1078,6 +1153,9 @@ model Notification {
   @@index([from_user_id])
   @@index([is_read])
   @@index([created_at])
+  // Índices de rendimiento (prisma/performance_indexes.sql)
+  @@index([user_id, is_read])
+  @@index([user_id, id])
   @@map("notifications")
 }
 
@@ -1105,7 +1183,7 @@ model CatalogCategory {
   erp_category_id Int?
   erp_company_id  Int?
   erp_branch_id   Int?
-  is_erp_synced   Boolean  @default(false)
+  is_erp_synced   Boolean   @default(false)
   erp_synced_at   DateTime?
 
   ownerUser    User?              @relation(fields: [user_id], references: [id], onDelete: SetNull)
@@ -1121,6 +1199,7 @@ model CatalogCategory {
   @@index([company_id, is_active])
   @@index([branch_id, is_active])
   @@index([parent_id])
+  @@index([is_global, level])
   @@index([slug])
   @@index([erp_category_id])
   @@index([is_erp_synced])
@@ -1188,12 +1267,12 @@ model CatalogItem {
   updated_at                 DateTime             @default(now())
 
   // NUEVO: Vínculo con ERP Fixora
-  erp_item_id       Int?
-  erp_company_id    Int?
-  erp_branch_id     Int?
-  erp_category_id   Int?
-  is_erp_synced     Boolean  @default(false)
-  erp_synced_at     DateTime?
+  erp_item_id     Int?
+  erp_company_id  Int?
+  erp_branch_id   Int?
+  erp_category_id Int?
+  is_erp_synced   Boolean   @default(false)
+  erp_synced_at   DateTime?
 
   user                 User                   @relation(fields: [user_id], references: [id], onDelete: Cascade)
   company              Company?               @relation(fields: [company_id], references: [id], onDelete: SetNull)
@@ -1205,7 +1284,12 @@ model CatalogItem {
   reservations         Reservation[]
   personnelAssignments PersonnelCatalogItem[]
   saleLines            SaleLine[]
+  completedWorks       CompletedWork[]
 
+  variants CatalogItemVariant[]
+  inventorySettings InventoryItemSettings?
+  inventoryStock InventoryStock[]
+  inventoryMovements InventoryMovement[]
   @@index([user_id, is_active])
   @@index([company_id, is_active])
   @@index([branch_id, is_active])
@@ -1284,6 +1368,7 @@ model CatalogCoupon {
   redemptions CatalogCouponRedemption[]
 
   @@index([company_id, is_active])
+  @@index([user_id, is_active])
   @@index([branch_id, is_active])
   @@index([code])
   @@index([is_active])
@@ -1305,4 +1390,530 @@ model CatalogCouponRedemption {
   @@index([coupon_id])
   @@index([user_id])
   @@map("catalog_coupon_redemptions")
+}
+
+/// Programa de fidelidad configurado por el profesional (worker).
+model LoyaltyProgram {
+  id              Int               @id @default(autoincrement())
+  professional_id Int
+  name            String            @default("Programa de fidelidad") @db.VarChar(255)
+  /// Visitas completadas necesarias para ganar el premio.
+  required_visits Int               @default(3)
+  reward_type     LoyaltyRewardType @default(free_visit)
+  /// % o monto fijo según reward_type (0 si free_visit).
+  reward_value    Decimal           @default(0) @db.Decimal(10, 2)
+  is_active       Boolean           @default(false)
+  created_at      DateTime          @default(now())
+  updated_at      DateTime          @default(now())
+
+  professional User              @relation("LoyaltyProgramOwner", fields: [professional_id], references: [id], onDelete: Cascade)
+  progress     LoyaltyProgress[]
+
+  @@unique([professional_id])
+  @@index([is_active])
+  @@map("loyalty_programs")
+}
+
+/// Progreso de un cliente dentro del programa de fidelidad de un profesional.
+model LoyaltyProgress {
+  id                Int      @id @default(autoincrement())
+  program_id        Int
+  client_id         Int
+  visits_count      Int      @default(0)
+  rewards_available Int      @default(0)
+  created_at        DateTime @default(now())
+  updated_at        DateTime @default(now())
+
+  program LoyaltyProgram @relation(fields: [program_id], references: [id], onDelete: Cascade)
+  client  User           @relation("LoyaltyProgressClient", fields: [client_id], references: [id], onDelete: Cascade)
+
+  @@unique([program_id, client_id])
+  @@index([client_id])
+  @@map("loyalty_progress")
+}
+
+/// Trabajo completado (se crea cuando una cita es valorada y pagada)
+model CompletedWork {
+  id             Int      @id @default(autoincrement())
+  reservation_id Int      @unique // Cita origen
+  worker_id      Int // Profesional que realizó el trabajo
+  client_id      Int // Cliente que contrató
+  service_id     Int? // Servicio del catálogo
+  service_name   String   @db.VarChar(500) // Nombre del servicio
+  service_price  Decimal  @db.Decimal(12, 2) // Precio del servicio
+  materials_cost Decimal  @default(0) @db.Decimal(12, 2) // Costo de materiales extras
+  total_amount   Decimal  @db.Decimal(12, 2) // Total cobrado
+  currency       String   @default("MXN") @db.VarChar(8)
+  completed_at   DateTime // Fecha de finalización
+  rating         Int? // Calificación del cliente (1-5)
+  created_at     DateTime @default(now())
+
+  reservation Reservation  @relation(fields: [reservation_id], references: [id], onDelete: Cascade)
+  worker      User         @relation("CompletedWorkWorker", fields: [worker_id], references: [id], onDelete: Cascade)
+  client      User         @relation("CompletedWorkClient", fields: [client_id], references: [id], onDelete: Cascade)
+  catalogItem CatalogItem? @relation(fields: [service_id], references: [id], onDelete: SetNull)
+
+  @@index([worker_id, completed_at])
+  @@index([client_id])
+  @@index([service_id])
+  @@map("completed_works")
+}
+
+/// Valoración de un servicio por parte del cliente
+model ServiceReview {
+  id             Int      @id @default(autoincrement())
+  reservation_id Int      @unique // Cita valorada
+  worker_id      Int // Profesional valorado
+  client_id      Int // Cliente que valora
+  rating         Int // Calificación 1-5
+  comment        String?  @db.Text // Comentario opcional
+  created_at     DateTime @default(now())
+
+  reservation Reservation @relation(fields: [reservation_id], references: [id], onDelete: Cascade)
+  worker      User        @relation("ServiceReviewWorker", fields: [worker_id], references: [id], onDelete: Cascade)
+  client      User        @relation("ServiceReviewClient", fields: [client_id], references: [id], onDelete: Cascade)
+
+  @@index([worker_id])
+  @@index([client_id])
+  @@index([rating])
+  @@map("service_reviews")
+}
+
+/// Vínculo de una cuenta de la app (profesional o dueño de empresa) con una empresa de Fixora ERP.
+/// Una por usuario: el catálogo del ERP se sincroniza a los ítems y categorías de este usuario.
+model ErpConnection {
+  id                 Int       @id @default(autoincrement())
+  user_id            Int       @unique
+  /// Empresa de la app a la que se asigna el catálogo sincronizado (opcional: un profesional independiente no tiene).
+  company_id         Int?
+  /// Cliente del directorio maestro (back-end-admin-fixora); el ERP lo usa para elegir la base de datos.
+  erp_client_user_id Int
+  erp_company_id     Int
+  erp_company_name   String?   @db.VarChar(255)
+  /// Si se elige, solo se sincroniza lo disponible en esa sucursal del ERP.
+  erp_branch_id      Int?
+  erp_branch_name    String?   @db.VarChar(255)
+  /// Correo con el que se vinculó en el ERP (la contraseña no se guarda).
+  erp_email          String    @db.VarChar(255)
+  is_active          Boolean   @default(true)
+  last_synced_at     DateTime?
+  last_sync_result   Json?
+  last_sync_error    String?   @db.Text
+  created_at         DateTime  @default(now())
+  updated_at         DateTime  @default(now()) @updatedAt
+
+  user User @relation("ErpConnectionOwner", fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@index([company_id])
+  @@map("erp_connections")
+}
+
+/// Monedero — cubos de saldo. Fase 1: solo "promotional" (crédito interno, no retirable). "withdrawable" queda en 0
+/// hasta la fase 2 (dinero real con proveedor de pagos).
+enum WalletBucket {
+  promotional
+  withdrawable
+  /// Puntos de fidelidad de un cliente con UN profesional (scope_user_id); amount = puntos, no centavos
+  points
+}
+
+/// Tipo de movimiento del monedero
+enum WalletTransactionKind {
+  bonus
+  reward
+  refund
+  admin_adjustment
+  spend
+  expiration
+}
+
+/// Cuenta de monedero de un usuario. Los saldos se guardan en centavos (enteros) y se actualizan en la misma
+/// transacción que el movimiento, sin permitir saldo negativo.
+model Wallet {
+  id                         Int      @id @default(autoincrement())
+  user_id                    Int      @unique
+  currency                   String   @default("MXN") @db.VarChar(3)
+  promotional_balance_cents  Int      @default(0)
+  withdrawable_balance_cents Int      @default(0)
+  created_at                 DateTime @default(now())
+  updated_at                 DateTime @default(now())
+
+  user           User                  @relation("UserWallet", fields: [user_id], references: [id], onDelete: Cascade)
+  transactions   WalletTransaction[]
+  scopedBalances WalletScopedBalance[]
+
+  @@map("wallets")
+}
+
+/// Libro de movimientos (solo se agregan filas; las correcciones son movimientos nuevos).
+model WalletTransaction {
+  id                  Int                   @id @default(autoincrement())
+  wallet_id           Int
+  bucket              WalletBucket          @default(promotional)
+  kind                WalletTransactionKind
+  /// Positivo = entra saldo; negativo = sale
+  amount_cents        Int
+  balance_after_cents Int
+  reason              String                @db.VarChar(255)
+  reference_type      String?               @db.VarChar(50)
+  reference_id        Int?
+  /// El mismo evento nunca acredita dos veces
+  idempotency_key     String                @unique @db.VarChar(191)
+  /// Puntos: profesional con el que son válidos
+  scope_user_id       Int?
+  metadata            Json?
+  created_by          Int?
+  expires_at          DateTime?
+  created_at          DateTime              @default(now())
+
+  wallet Wallet @relation(fields: [wallet_id], references: [id], onDelete: Cascade)
+
+  @@index([wallet_id, created_at])
+  @@index([wallet_id, bucket, scope_user_id, expires_at])
+  @@index([kind])
+  @@map("wallet_transactions")
+}
+
+/// Quién absorbe un descuento (hoy el profesional; preparado para aliados y la plataforma)
+enum DiscountFundedBy {
+  professional
+  ally
+  platform
+}
+
+/// Reglas de descuentos de cada profesional: qué combinaciones acepta en una reserva. Por defecto no se acumulan.
+/// Orden de aplicación: promoción → cupón → puntos de fidelidad. El descuento es solo sobre el servicio y el
+/// precio nunca queda negativo.
+model DiscountSettings {
+  id                          Int      @id @default(autoincrement())
+  user_id                     Int      @unique
+  /// Promoción automática + cupón en la misma reserva
+  allow_promotion_with_coupon Boolean  @default(false)
+  /// Canjear puntos de fidelidad cuando ya hay promoción o cupón
+  allow_points_with_discounts Boolean  @default(false)
+  /// Tope del descuento total (% del precio del servicio); null = sin tope
+  max_discount_percent        Int?
+  created_at                  DateTime @default(now())
+  updated_at                  DateTime @default(now()) @updatedAt
+
+  @@map("discount_settings")
+}
+
+/// Datos extra de promociones y cupones (tabla aparte para no tocar las tablas existentes): quién paga el descuento
+/// e identificadores para sincronizar con el ERP.
+model DiscountMeta {
+  id            Int              @id @default(autoincrement())
+  /// "promotion" | "coupon"
+  target_type   String           @db.VarChar(20)
+  target_id     Int
+  funded_by     DiscountFundedBy @default(professional)
+  ally_id       Int?
+  ally_name     String?          @db.VarChar(255)
+  /// Sincronización con el ERP (no implementada): id global, origen, id en el ERP, versión y borrado lógico
+  uuid          String           @unique @default(uuid()) @db.Uuid
+  source_system String           @default("app") @db.VarChar(10)
+  external_id   String?          @db.VarChar(100)
+  version       Int              @default(1)
+  deleted_at    DateTime?
+  synced_at     DateTime?
+  created_at    DateTime         @default(now())
+  updated_at    DateTime         @default(now()) @updatedAt
+
+  @@unique([target_type, target_id])
+  @@index([external_id])
+  @@map("discount_meta")
+}
+
+/// Saldo por cubo y por profesional (puntos de fidelidad del cliente con cada profesional). Se actualiza en la misma
+/// transacción que su movimiento, sin permitir saldo negativo.
+model WalletScopedBalance {
+  id            Int          @id @default(autoincrement())
+  wallet_id     Int
+  bucket        WalletBucket
+  scope_user_id Int
+  balance       Int          @default(0)
+  updated_at    DateTime     @default(now()) @updatedAt
+
+  wallet Wallet @relation(fields: [wallet_id], references: [id], onDelete: Cascade)
+
+  @@unique([wallet_id, bucket, scope_user_id])
+  @@index([scope_user_id])
+  @@map("wallet_scoped_balances")
+}
+
+/// Cómo funciona la fidelidad de un profesional (tabla aparte de loyalty_programs para no tocarla):
+/// "visits" = N visitas → premio (usa loyalty_programs); "points" = X puntos por cada $Y pagados, canjeables al reservar.
+model LoyaltyConfig {
+  id                   Int      @id @default(autoincrement())
+  user_id              Int      @unique
+  /// "visits" | "points"
+  mode                 String   @default("visits") @db.VarChar(10)
+  /// Puntos que gana el cliente por cada `amount_per_points` pesos pagados (modo puntos)
+  points_per_amount    Int      @default(1)
+  amount_per_points    Int      @default(10)
+  /// Valor de 1 punto al canjear, en centavos (100 = $1)
+  point_value_cents    Int      @default(100)
+  /// Mínimo de puntos para poder canjear
+  min_points_to_redeem Int      @default(0)
+  /// Tope del canje: % del precio del servicio que se puede pagar con puntos (null = sin tope)
+  max_redeem_percent   Int?
+  /// Puntos de premio al completar las N visitas (modo visitas, recompensa "puntos")
+  visit_reward_points  Int?
+  /// Vigencia de los puntos: null = nunca vencen; N = vencen N días después de ganarlos
+  points_expire_days   Int?
+  is_active            Boolean  @default(true)
+  created_at           DateTime @default(now())
+  updated_at           DateTime @default(now()) @updatedAt
+
+  @@map("loyalty_configs")
+}
+
+/// Visitas contadas para fidelidad: una por cita (no se cuenta dos veces la misma cita)
+model LoyaltyVisit {
+  id              Int      @id @default(autoincrement())
+  reservation_id  Int      @unique
+  professional_id Int
+  client_id       Int
+  created_at      DateTime @default(now())
+
+  @@index([professional_id, client_id])
+  @@map("loyalty_visits")
+}
+
+/// Cambios pendientes de enviar al ERP (patrón outbox). Hoy solo se registran; el envío se implementa al conectar el ERP.
+/// El ERP debe aplicar cada evento una sola vez (idempotente por event_id).
+model SyncOutbox {
+  id            Int       @id @default(autoincrement())
+  event_id      String    @unique @default(uuid()) @db.Uuid
+  /// "promotion" | "coupon" | "discount_settings" | "loyalty_config"
+  entity        String    @db.VarChar(40)
+  /// "create" | "update" | "delete"
+  operation     String    @db.VarChar(10)
+  local_id      Int
+  /// Profesional dueño del registro (para saber a qué empresa/sucursal del ERP va)
+  owner_user_id Int
+  /// Registro completo en esta versión
+  payload       Json
+  /// "pending" | "sent" | "failed"
+  status        String    @default("pending") @db.VarChar(10)
+  attempts      Int       @default(0)
+  last_error    String?
+  created_at    DateTime  @default(now())
+  sent_at       DateTime?
+
+  @@index([status, created_at])
+  @@index([entity, local_id])
+  @@map("sync_outbox")
+}
+
+// BORRADOR (NO APLICADO) — modelos para schema.prisma que corresponden a inventario_tallas_almacenes.sql.
+// Agregarlos a schema.prisma SOLO después de correr el SQL (con el OK de Jorge Luis), y luego `prisma generate`.
+// También hay que agregar las relaciones inversas indicadas al final en Company, CompanyBranch, CatalogItem, Sale y User.
+
+/// Almacén de una tienda (o de una sucursal de una empresa).
+model InventoryWarehouse {
+  id         Int      @id @default(autoincrement())
+  company_id Int
+  branch_id  Int?
+  name       String   @db.VarChar(120)
+  is_default Boolean  @default(false)
+  is_active  Boolean  @default(true)
+  created_at DateTime @default(now())
+  updated_at DateTime @default(now())
+
+  company   Company             @relation(fields: [company_id], references: [id], onDelete: Cascade)
+  branch    CompanyBranch?      @relation(fields: [branch_id], references: [id], onDelete: SetNull)
+  stock     InventoryStock[]
+  movements InventoryMovement[] @relation("MovementWarehouse")
+  related   InventoryMovement[] @relation("MovementRelatedWarehouse")
+
+  @@index([company_id, is_active], map: "inventory_warehouses_company_idx")
+  @@index([branch_id], map: "inventory_warehouses_branch_idx")
+  @@map("inventory_warehouses")
+}
+
+/// Variante de un producto (combinación Talla × Color). Sin variantes = variante implícita 0.
+model CatalogItemVariant {
+  id               Int      @id @default(autoincrement())
+  catalog_item_id  Int
+  option1          String?  @db.VarChar(60)
+  option2          String?  @db.VarChar(60)
+  color_hex        String?  @db.VarChar(9)
+  label            String   @db.VarChar(140)
+  sku              String?  @db.VarChar(80)
+  barcode          String?  @db.VarChar(80)
+  price            Decimal? @db.Decimal(10, 2)
+  image_url        String?  @db.Text
+  is_active        Boolean  @default(true)
+  erp_variation_id Int?
+  created_at       DateTime @default(now())
+  updated_at       DateTime @default(now())
+
+  catalogItem CatalogItem @relation(fields: [catalog_item_id], references: [id], onDelete: Cascade)
+
+  // La unicidad (producto, talla, color) la da el índice catalog_item_variants_combo_uq del SQL (con COALESCE)
+  @@index([catalog_item_id, is_active], map: "catalog_item_variants_item_idx")
+  @@map("catalog_item_variants")
+}
+
+/// Ajustes de inventario de un producto.
+model InventoryItemSettings {
+  catalog_item_id      Int      @id
+  track_inventory      Boolean  @default(true)
+  allow_negative_stock Boolean  @default(false)
+  low_stock_threshold  Decimal? @db.Decimal(12, 3)
+  option1_name         String?  @default("Talla") @db.VarChar(40)
+  option2_name         String?  @default("Color") @db.VarChar(40)
+  updated_at           DateTime @default(now())
+
+  catalogItem CatalogItem @relation(fields: [catalog_item_id], references: [id], onDelete: Cascade)
+
+  @@map("inventory_item_settings")
+}
+
+/// Existencia por almacén + producto + variante (variant_id 0 = sin variantes).
+model InventoryStock {
+  id              Int      @id @default(autoincrement())
+  warehouse_id    Int
+  catalog_item_id Int
+  variant_id      Int      @default(0)
+  quantity        Decimal  @default(0) @db.Decimal(12, 3)
+  updated_at      DateTime @default(now())
+
+  warehouse   InventoryWarehouse @relation(fields: [warehouse_id], references: [id], onDelete: Cascade)
+  catalogItem CatalogItem        @relation(fields: [catalog_item_id], references: [id], onDelete: Cascade)
+
+  @@unique([warehouse_id, catalog_item_id, variant_id], map: "inventory_stock_uq")
+  @@index([catalog_item_id, variant_id], map: "inventory_stock_item_idx")
+  @@map("inventory_stock")
+}
+
+/// Historial de movimientos (kárdex).
+model InventoryMovement {
+  id                   Int      @id @default(autoincrement())
+  warehouse_id         Int
+  catalog_item_id      Int?
+  variant_id           Int      @default(0)
+  item_title           String   @db.VarChar(255)
+  variant_label        String?  @db.VarChar(140)
+  /// entrada | venta | ajuste | devolucion | traspaso_salida | traspaso_entrada | apartado | apartado_liberado
+  type                 String   @db.VarChar(20)
+  quantity             Decimal  @db.Decimal(12, 3)
+  balance_after        Decimal  @db.Decimal(12, 3)
+  unit_price           Decimal? @db.Decimal(10, 2)
+  reason               String?  @db.Text
+  related_warehouse_id Int?
+  sale_id              Int?
+  user_id              Int?
+  created_at           DateTime @default(now())
+
+  warehouse        InventoryWarehouse  @relation("MovementWarehouse", fields: [warehouse_id], references: [id], onDelete: Cascade)
+  relatedWarehouse InventoryWarehouse? @relation("MovementRelatedWarehouse", fields: [related_warehouse_id], references: [id], onDelete: SetNull)
+  catalogItem      CatalogItem?        @relation(fields: [catalog_item_id], references: [id], onDelete: SetNull)
+  sale             Sale?               @relation(fields: [sale_id], references: [id], onDelete: SetNull)
+  user             User?               @relation("InventoryMovementUser", fields: [user_id], references: [id], onDelete: SetNull)
+
+  @@index([catalog_item_id, created_at(sort: Desc)], map: "inventory_movements_item_idx")
+  @@index([warehouse_id, created_at(sort: Desc)], map: "inventory_movements_warehouse_idx")
+  @@map("inventory_movements")
+}
+
+// Relaciones inversas a agregar en los modelos existentes:
+//   Company:       inventoryWarehouses InventoryWarehouse[]
+//   CompanyBranch: inventoryWarehouses InventoryWarehouse[]
+//   CatalogItem:   variants CatalogItemVariant[]  inventorySettings InventoryItemSettings?  inventoryStock InventoryStock[]  inventoryMovements InventoryMovement[]
+//   Sale:          inventoryMovements InventoryMovement[]
+//   User:          inventoryMovements InventoryMovement[] @relation("InventoryMovementUser")
+
+// ───────────────────────── Pedidos del Marketplace (prisma/pedidos_apartados.sql) ─────────────────────────
+
+/// Pedido de un cliente a una tienda: pending → accepted (piezas apartadas hasta expires_at) → completed (venta).
+model CustomerOrder {
+  id               Int       @id @default(autoincrement())
+  public_code      String?   @unique @db.VarChar(32)
+  company_id       Int
+  seller_user_id   Int
+  customer_user_id Int
+  /// pending | accepted | completed | rejected | cancelled | expired
+  status           String    @default("pending") @db.VarChar(20)
+  note             String?   @db.Text
+  reject_reason    String?   @db.Text
+  cancel_reason    String?   @db.Text
+  hold_hours       Int       @default(48)
+  warehouse_id     Int?
+  subtotal         Decimal   @default(0) @db.Decimal(12, 2)
+  total            Decimal   @default(0) @db.Decimal(12, 2)
+  pieces           Decimal   @default(0) @db.Decimal(12, 3)
+  sale_id          Int?
+  expires_at       DateTime?
+  accepted_at      DateTime?
+  completed_at     DateTime?
+  cancelled_at     DateTime?
+  created_at       DateTime  @default(now())
+  updated_at       DateTime  @default(now())
+
+  lines    CustomerOrderLine[]
+  payments CustomerOrderPayment[]
+
+  @@index([seller_user_id, status, created_at(sort: Desc)], map: "customer_orders_seller_idx")
+  @@index([customer_user_id, created_at(sort: Desc)], map: "customer_orders_customer_idx")
+  @@index([company_id, status], map: "customer_orders_company_idx")
+  @@index([status, expires_at], map: "customer_orders_expiry_idx")
+  @@map("customer_orders")
+}
+
+model CustomerOrderLine {
+  id              Int      @id @default(autoincrement())
+  order_id        Int
+  catalog_item_id Int?
+  variant_id      Int      @default(0)
+  item_title      String   @db.VarChar(255)
+  variant_label   String?  @db.VarChar(140)
+  image_url       String?  @db.Text
+  quantity        Decimal  @db.Decimal(12, 3)
+  unit_price      Decimal  @db.Decimal(10, 2)
+  original_price  Decimal? @db.Decimal(10, 2)
+  promo_name      String?  @db.VarChar(160)
+  line_total      Decimal  @default(0) @db.Decimal(12, 2)
+  tracked         Boolean  @default(true)
+
+  order CustomerOrder @relation(fields: [order_id], references: [id], onDelete: Cascade)
+
+  @@index([order_id], map: "customer_order_lines_order_idx")
+  @@map("customer_order_lines")
+}
+
+/// Anticipo (abono) de un apartado; cada uno es también una venta con folio (Ingresos).
+model CustomerOrderPayment {
+  id             Int      @id @default(autoincrement())
+  order_id       Int
+  /// anticipo | devolucion
+  kind           String   @default("anticipo") @db.VarChar(20)
+  amount         Decimal  @db.Decimal(12, 2)
+  payment_method String?  @db.VarChar(20)
+  sale_id        Int?
+  /// paid | refunded | kept
+  status         String   @default("paid") @db.VarChar(20)
+  note           String?  @db.Text
+  user_id        Int?
+  created_at     DateTime @default(now())
+
+  order CustomerOrder @relation(fields: [order_id], references: [id], onDelete: Cascade)
+
+  @@index([order_id], map: "customer_order_payments_order_idx")
+  @@map("customer_order_payments")
+}
+
+/// Ajustes de pedidos por tienda (sin fila = 48 h, sin anticipo mínimo, el anticipo se devuelve).
+model CustomerOrderSettings {
+  company_id          Int      @id
+  hold_hours          Int      @default(48)
+  accepts_orders      Boolean  @default(true)
+  min_deposit_percent Decimal? @db.Decimal(5, 2)
+  min_deposit_amount  Decimal? @db.Decimal(12, 2)
+  /// refund | keep (si el cliente cancela o vence el apartado)
+  deposit_policy      String   @default("refund") @db.VarChar(20)
+  updated_at          DateTime @default(now())
+
+  @@map("customer_order_settings")
 }

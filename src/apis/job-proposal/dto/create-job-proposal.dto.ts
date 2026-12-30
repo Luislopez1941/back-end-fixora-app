@@ -10,6 +10,10 @@ import {
 } from 'class-validator';
 
 export class CreateJobProposalDto {
+  @IsOptional()
+  @IsInt({ message: 'El job_id debe ser un número entero' })
+  job_id?: number;
+
   @IsInt({ message: 'El user_id debe ser un número entero' })
   user_id: number;
 
@@ -113,7 +117,4 @@ export class CreateJobProposalDto {
   @Max(180)
   location_lng?: number;
 
-  @IsOptional()
-  @IsString()
-  location_note?: string;
 }

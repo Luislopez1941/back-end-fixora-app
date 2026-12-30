@@ -6,6 +6,7 @@ import {
   Min,
   IsString,
   IsArray,
+  IsNumber,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
@@ -25,6 +26,15 @@ export class LocationInfoDto {
   @IsArray({ message: 'Los tipos deben ser un array' })
   @IsString({ each: true, message: 'Cada tipo debe ser un string' })
   types: string[];
+
+  // "Usar mi ubicación actual" de la app de clientes también manda las coordenadas
+  @IsOptional()
+  @IsNumber()
+  lat?: number;
+
+  @IsOptional()
+  @IsNumber()
+  lng?: number;
 }
 
 export class SearchCustomersPostDto {

@@ -6,6 +6,7 @@ import {
   IsArray,
   IsNumber,
   IsObject,
+  IsBoolean,
   Min,
   Max,
 } from 'class-validator';
@@ -50,6 +51,10 @@ export class CreateJobDto {
 
   @IsString({ message: 'El precio debe ser un string' })
   price: string;
+
+  @IsOptional()
+  @IsBoolean({ message: 'price_range debe ser un booleano' })
+  price_range?: boolean;
 
   @IsOptional()
   @IsInt({ message: 'El conteo de propuestas debe ser un número entero' })

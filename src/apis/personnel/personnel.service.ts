@@ -70,12 +70,15 @@ export class PersonnelService {
   }
 
   async create(createPersonnelDto: CreatePersonnelDto) {
-    await this.validateUserLink(createPersonnelDto.user_id);
-    await this.validateOrganizationLinks(
-      createPersonnelDto.company_id,
-      createPersonnelDto.branch_id,
-    );
-    await this.validateCatalogItemLinks(createPersonnelDto.catalog_item_ids);
+    // Validaciones independientes: en paralelo (si alguna falla, lanza igual que antes)
+    await Promise.all([
+      this.validateUserLink(createPersonnelDto.user_id),
+      this.validateOrganizationLinks(
+        createPersonnelDto.company_id,
+        createPersonnelDto.branch_id,
+      ),
+      this.validateCatalogItemLinks(createPersonnelDto.catalog_item_ids),
+    ]);
 
     const salaryEnabled = createPersonnelDto.salary_enabled ?? false;
     const calendarEnabled =
@@ -303,13 +306,16 @@ export class PersonnelService {
   }
 
   async update(id: number, updatePersonnelDto: UpdatePersonnelDto) {
-    await this.findOne(id);
-    await this.validateUserLink(updatePersonnelDto.user_id);
-    await this.validateOrganizationLinks(
-      updatePersonnelDto.company_id,
-      updatePersonnelDto.branch_id,
-    );
-    await this.validateCatalogItemLinks(updatePersonnelDto.catalog_item_ids);
+    // Validaciones independientes: en paralelo (si alguna falla, lanza igual que antes)
+    await Promise.all([
+      this.findOne(id),
+      this.validateUserLink(updatePersonnelDto.user_id),
+      this.validateOrganizationLinks(
+        updatePersonnelDto.company_id,
+        updatePersonnelDto.branch_id,
+      ),
+      this.validateCatalogItemLinks(updatePersonnelDto.catalog_item_ids),
+    ]);
 
     const salaryEnabled =
       updatePersonnelDto.salary_enabled === undefined
@@ -393,12 +399,15 @@ export class PersonnelService {
   }
 
   async transfer(id: number, transferDto: TransferPersonnelDto) {
-    const current = await this.findOne(id);
-    await this.validateUserLink(transferDto.moved_by_user_id);
-    await this.validateOrganizationLinks(
-      transferDto.to_company_id,
-      transferDto.to_branch_id,
-    );
+    // Validaciones independientes: en paralelo
+    const [current] = await Promise.all([
+      this.findOne(id),
+      this.validateUserLink(transferDto.moved_by_user_id),
+      this.validateOrganizationLinks(
+        transferDto.to_company_id,
+        transferDto.to_branch_id,
+      ),
+    ]);
 
     return this.prisma.$transaction(async (tx) => {
       const updated = await tx.personnel.update({

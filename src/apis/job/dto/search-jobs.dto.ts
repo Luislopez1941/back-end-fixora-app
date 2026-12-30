@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsOptional,
   IsString,
   IsNumber,
@@ -100,4 +101,10 @@ export class SearchJobsDto {
   @Min(1, { message: 'El límite debe ser mayor a 0' })
   @Type(() => Number)
   limit?: number = 10;
+
+  /** Incluir las imágenes (base64) en el listado. Por defecto no: pesan mucho y el listado no las muestra. */
+  @IsOptional()
+  @IsBoolean()
+  @Type(() => Boolean)
+  includeImages?: boolean;
 }

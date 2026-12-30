@@ -133,6 +133,20 @@ export class CreateReservationDto {
   payment_snapshot?: Record<string, unknown>;
 
   @ApiPropertyOptional({
+    description: 'Código de cupón del profesional. Se valida y se canjea al crear la reserva (no se acumula con promociones).',
+    example: 'CORTE20',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  coupon_code?: string;
+
+  @ApiPropertyOptional({ description: 'Puntos de fidelidad del cliente con este profesional a canjear en esta reserva', example: 50 })
+  @IsOptional()
+  @IsInt()
+  redeem_points?: number;
+
+  @ApiPropertyOptional({
     description: 'Modo de prestación del servicio (home, on_site, both).',
     enum: INDIVIDUAL_SERVICE_DELIVERY_MODES,
     example: 'on_site',

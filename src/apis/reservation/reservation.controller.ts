@@ -9,6 +9,7 @@ import {
   ValidationPipe,
   Logger,
   ParseIntPipe,
+  Query,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -16,6 +17,7 @@ import {
   ApiResponse,
   ApiBody,
   ApiParam,
+  ApiQuery,
 } from '@nestjs/swagger';
 import { ReservationService } from './reservation.service';
 import { CreateReservationDto } from './dto/create-reservation.dto';
@@ -87,6 +89,19 @@ export class ReservationController {
     }
   }
 
+  @Get('busy/:professionalId')
+  @ApiOperation({
+    summary: 'Horas ocupadas de un profesional (para elegir horario al reservar)',
+    description: 'Solo fecha y horas de las citas activas; sin datos de clientes. Rango opcional ?from=YYYY-MM-DD&to=YYYY-MM-DD.',
+  })
+  busySlots(
+    @Param('professionalId', ParseIntPipe) professionalId: number,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+  ) {
+    return this.reservationService.findBusySlots(professionalId, from, to);
+  }
+
   @Get('upcoming/user/:id')
   @ApiOperation({
     summary: 'Citas próximas del usuario',
@@ -106,9 +121,18 @@ export class ReservationController {
       'Devuelve citas concluidas, canceladas, rechazadas y citas activas vencidas.',
   })
   @ApiParam({ name: 'id', description: 'ID del usuario', type: Number })
+  @ApiQuery({ name: 'limit', required: false, description: 'Máximo de citas (por defecto 100, tope 500)' })
+  @ApiQuery({ name: 'page', required: false, description: 'Página (desde 1)' })
   @ApiResponse({ status: 200, description: 'Historial obtenido' })
-  async findHistoryByUser(@Param('id', ParseIntPipe) id: number) {
-    return this.reservationService.findHistoryByUserId(id);
+  async findHistoryByUser(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('limit') limit?: string,
+    @Query('page') page?: string,
+  ) {
+    return this.reservationService.findHistoryByUserId(id, {
+      limit: limit ? Number(limit) : undefined,
+      page: page ? Number(page) : undefined,
+    });
   }
 
   @Get('get/:type/:id')
@@ -195,5 +219,125 @@ export class ReservationController {
     @Body(ValidationPipe) createSaleDto: CreateSaleDto,
   ) {
     return this.reservationService.createSale(reservationId, createSaleDto);
+  }
+
+  @Post('complete/:id')
+  @ApiOperation({
+    summary: 'Completar trabajo',
+    description:
+      'Worker marca la cita como completada. Calcula el total (servicio + materiales) y cambia estado a finished_work. Notifica al cliente para que valore el servicio.',
+  })
+  @ApiParam({ name: 'id', description: 'ID de la reservación', type: Number })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        worker_id: { type: 'number', description: 'ID del worker' },
+      },
+      required: ['worker_id'],
+    },
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Trabajo completado, esperando valoración del cliente',
+  })
+  @ApiResponse({ status: 400, description: 'Datos inválidos' })
+  @ApiResponse({ status: 404, description: 'Reservación no encontrada' })
+  async completeWork(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { worker_id: number },
+  ) {
+    return this.reservationService.completeWork(id, body.worker_id);
+  }
+
+  @Post('review/:id')
+  @ApiOperation({
+    summary: 'Valorar servicio',
+    description:
+      'Cliente valora el servicio completado. Crea registro de valoración, procesa pago si hay monto, crea trabajo completado y registra ingreso. Cambia estado a completed.',
+  })
+  @ApiParam({ name: 'id', description: 'ID de la reservación', type: Number })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        client_id: { type: 'number', description: 'ID del cliente' },
+        rating: {
+          type: 'number',
+          description: 'Calificación 1-5',
+          minimum: 1,
+          maximum: 5,
+        },
+        comment: { type: 'string', description: 'Comentario opcional' },
+      },
+      required: ['client_id', 'rating'],
+    },
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Servicio valorado, pago procesado, trabajo registrado',
+  })
+  @ApiResponse({ status: 400, description: 'Datos inválidos' })
+  @ApiResponse({ status: 404, description: 'Reservación no encontrada' })
+  async reviewService(
+    @Param('id', ParseIntPipe) id: number,
+    @Body()
+    body: {
+      client_id: number;
+      rating: number;
+      comment?: string;
+    },
+  ) {
+    return this.reservationService.reviewService(
+      id,
+      body.client_id,
+      body.rating,
+      body.comment,
+    );
+  }
+
+  @Post('report-problem/:id')
+  @ApiOperation({
+    summary: 'Reportar problema con cita',
+    description:
+      'Worker reporta que el cliente no llegó o que el servicio no se pudo realizar. No genera venta ni ingreso.',
+  })
+  @ApiParam({ name: 'id', description: 'ID de la reservación', type: Number })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: {
+        worker_id: { type: 'number', description: 'ID del worker' },
+        problem_type: {
+          type: 'string',
+          enum: ['no_show', 'service_failed'],
+          description: 'Tipo de problema',
+        },
+        notes: { type: 'string', description: 'Notas adicionales opcionales' },
+      },
+      required: ['worker_id', 'problem_type'],
+    },
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Problema reportado exitosamente',
+  })
+  @ApiResponse({ status: 400, description: 'Datos inválidos' })
+  @ApiResponse({ status: 404, description: 'Reservación no encontrada' })
+  async reportProblem(
+    @Param('id', ParseIntPipe) id: number,
+    @Body()
+    body: {
+      worker_id: number;
+      problem_type: 'no_show' | 'service_failed';
+      notes?: string;
+    },
+  ) {
+    return this.reservationService.reportProblem(
+      id,
+      body.worker_id,
+      body.problem_type,
+      body.notes,
+    );
   }
 }

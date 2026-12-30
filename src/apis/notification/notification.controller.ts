@@ -6,6 +6,7 @@ import {
   Patch,
   Param,
   Delete,
+  Query,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -92,8 +93,20 @@ export class NotificationController {
     },
   })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
-  async findAllByUserId(@Param('userId') userId: string) {
-    return this.notificationService.findAllByUserId(userId);
+  async findAllByUserId(
+    @Param('userId') userId: string,
+    @Query('limit') limit?: string,
+    @Query('cursor') cursor?: string,
+    @Query('unread') unread?: string,
+    @Query('types') types?: string,
+  ) {
+    // Paginación por cursor (id de la última notificación recibida); sin parámetros devuelve las 50 más recientes
+    return this.notificationService.findAllByUserId(userId, {
+      limit: limit ? Number(limit) : undefined,
+      cursor: cursor ? Number(cursor) : undefined,
+      unreadOnly: unread === 'true' || unread === '1',
+      types: types ? types.split(',').map((t) => t.trim()).filter(Boolean) : undefined,
+    });
   }
 
   @Patch('mark-all-as-read/:userId')
@@ -112,8 +125,13 @@ export class NotificationController {
     description: 'Notificaciones marcadas como leídas exitosamente',
   })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
-  async markAllAsRead(@Param('userId') userId: string) {
-    return this.notificationService.markAllAsRead(userId);
+  async markAllAsRead(
+    @Param('userId') userId: string,
+    @Body() body?: { types?: string[] },
+  ) {
+    // Opcional: { types: [...] } marca solo esos tipos (una consulta en vez de una por notificación)
+    const types = Array.isArray(body?.types) ? body!.types : undefined;
+    return this.notificationService.markAllAsRead(userId, types);
   }
 
   @Patch('mark-as-read/:id')

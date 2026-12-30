@@ -18,7 +18,13 @@ export class SupabaseService {
       throw new Error('Supabase URL and Key must be provided');
     }
 
-    this.supabase = createClient(supabaseUrl, supabaseKey);
+    // Tiempo límite de 15 s por petición: Supabase nunca deja colgado el socket
+    this.supabase = createClient(supabaseUrl, supabaseKey, {
+      global: {
+        fetch: (input: any, init?: any) =>
+          fetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(15_000) }),
+      },
+    });
   }
 
   getClient(): SupabaseClient {

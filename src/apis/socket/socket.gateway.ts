@@ -234,7 +234,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   // Función helper para emitir el total de mensajes y notificaciones no leídas a un usuario
-  private async emitUnreadCount(userId: number, socketId?: string) {
+  async emitUnreadCount(userId: number, socketId?: string) {
     try {
       // Calcular mensajes no leídos
       const totalUnreadMessages =
@@ -368,6 +368,9 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       // Suscribirse a canales de Supabase para este usuario
       await this.socketService.subscribeToUserChannel(client.id, user.id);
 
+      // Id del usuario en el propio socket: con Redis, cualquier copia del servidor lo ve con fetchSockets()
+      client.data.userId = Number(user.id);
+
       // Unir al usuario a su sala personal
       client.join(`user_${user.id}`);
 
@@ -456,6 +459,12 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
         // Remover usuario de la lista de conectados
         this.socketService.removeUser(client.id);
         console.log('Usuario removido de la lista de conectados');
+
+        // Si sigue conectado en otro dispositivo (o en otra copia del servidor), no se anuncia como desconectado
+        if (await this.isUserOnline(user.userId)) {
+          console.log('El usuario sigue conectado en otro dispositivo; no se envía user-offline');
+          return;
+        }
 
         // Notificar a usuarios que tienen chats con este usuario que está offline
         console.log('Enviando notificaciones user-offline...');
@@ -633,13 +642,11 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
         }
 
         const savedMessage = result.data;
-        const isReceiverOnline =
-          this.socketService.getUserByUserId(data.receiver_id.toString()) !== null;
+        const [isReceiverOnline, receiverHasChatOpen] = await Promise.all([
+          this.isUserOnline(data.receiver_id),
+          this.isChatOpenForUser(Number(data.receiver_id), Number(data.chat_id)),
+        ]);
         const issuerHasChatOpen = data.issuer_has_chat_open === true;
-        const receiverHasChatOpen = this.socketService.isChatOpenForUser(
-          data.receiver_id,
-          data.chat_id,
-        );
         const bothUsersInChat = issuerHasChatOpen && receiverHasChatOpen;
 
         // Determinar estado inicial del mensaje
@@ -851,7 +858,7 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   @SubscribeMessage('get_online_users')
-  handleGetOnlineUsers(@ConnectedSocket() client: Socket) {
+  async handleGetOnlineUsers(@ConnectedSocket() client: Socket) {
     try {
       const user = this.socketService.getUser(client.id);
       if (!user) {
@@ -861,9 +868,14 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       // Retornar lista de usuarios conectados directamente desde el Map (O(1))
       // El Map se mantiene actualizado por handleConnection/handleDisconnect
-      const allUsers = this.socketService.getAllUsers();
+      // Todos los sockets de todas las copias del servidor (con Redis); sin Redis, los de esta copia
+      const sockets = await this.server.fetchSockets();
       const uniqueUserIds = [
-        ...new Set(allUsers.map((u) => parseInt(u.userId.toString()))),
+        ...new Set(
+          sockets
+            .map((s) => Number(s.data?.userId))
+            .filter((id) => Number.isFinite(id)),
+        ),
       ];
 
       client.emit('online_users', uniqueUserIds);
@@ -874,32 +886,52 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
   }
 
-  // Método para enviar mensaje a un usuario específico
+  /**
+   * ¿El usuario tiene algún socket conectado? Consulta la sala `user_<id>`, así funciona igual con una copia del
+   * servidor (memoria) o con varias (Redis). Antes se buscaba en un Map local y en clúster daba "desconectado".
+   */
+  async isUserOnline(userId: number | string): Promise<boolean> {
+    if (!this.server) return false;
+    try {
+      const sockets = await this.server.in(`user_${userId}`).fetchSockets();
+      return sockets.length > 0;
+    } catch (error: any) {
+      this.logger.warn(`isUserOnline(${userId}) falló: ${error?.message ?? error}`);
+      return false;
+    }
+  }
+
+  /** ¿El usuario tiene abierto este chat en algún dispositivo? (sockets en `chat_<id>` cuyo data.userId coincide). */
+  async isChatOpenForUser(userId: number, chatId: number): Promise<boolean> {
+    if (!this.server) return false;
+    try {
+      const sockets = await this.server.in(`chat_${chatId}`).fetchSockets();
+      return sockets.some((s) => Number(s.data?.userId) === Number(userId));
+    } catch (error: any) {
+      this.logger.warn(`isChatOpenForUser(${userId}, ${chatId}) falló: ${error?.message ?? error}`);
+      return this.socketService.isChatOpenForUser(userId, chatId);
+    }
+  }
+
+  /**
+   * Envía un evento a todos los dispositivos del usuario (sala `user_<id>`). Funciona entre copias del servidor con
+   * Redis. Devuelve si el usuario estaba conectado.
+   */
   async sendToUser(userId: string, event: string, data: any) {
     if (!this.server) {
       this.logger.warn(`❌ Server not available`);
       return false;
     }
-
-    const userConnection = this.socketService.getUserByUserId(userId);
-    if (userConnection) {
-      try {
-        // Enviar directamente usando Socket.IO - maneja automáticamente si el socket no existe
-        this.server.to(userConnection.socketId).emit(event, data);
-        this.logger.log(
-          `✅ Sent '${event}' to user ${userId} (socket: ${userConnection.socketId})`,
-        );
-        return true;
-      } catch (error) {
-        this.logger.error(
-          `❌ Error sending '${event}' to user ${userId}:`,
-          error,
-        );
-        return false;
+    try {
+      const online = await this.isUserOnline(userId);
+      if (online) {
+        this.server.to(`user_${userId}`).emit(event, data);
       }
+      return online;
+    } catch (error) {
+      this.logger.error(`❌ Error sending '${event}' to user ${userId}:`, error);
+      return false;
     }
-    this.logger.warn(`❌ User ${userId} not found in connected users`);
-    return false;
   }
 
   // Método para verificar usuarios conectados
@@ -1004,24 +1036,12 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
     try {
       const { issuer_id, receiver_id, chat_id } = messageData;
 
-      // Enviar a ambos usuarios específicos
-      await this.sendToUser(
-        issuer_id.toString(),
-        'new_message_received',
-        messageData,
-      );
-      await this.sendToUser(
-        receiver_id.toString(),
-        'new_message_received',
-        messageData,
-      );
-
-      // También enviar a la sala del chat
-      await this.sendToRoom(
-        `chat_${chat_id}`,
-        'new_message_received',
-        messageData,
-      );
+      // A ambos usuarios y a la sala del chat, en paralelo
+      await Promise.all([
+        this.sendToUser(issuer_id.toString(), 'new_message_received', messageData),
+        this.sendToUser(receiver_id.toString(), 'new_message_received', messageData),
+        this.sendToRoom(`chat_${chat_id}`, 'new_message_received', messageData),
+      ]);
 
       this.logger.log(
         `New message notification sent to users ${issuer_id} and ${receiver_id}`,
@@ -1635,8 +1655,13 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
       // Procesar nuevo mensaje
       const result = await this.socketService.sendNewMessage(messageData);
 
-      // Enviar a todos los usuarios conectados
-      this.server.emit('newMessage', result);
+      // Solo a los dos participantes (antes se enviaba a todos los usuarios conectados)
+      const payload: any = (result as any)?.data ?? result;
+      const issuerId = payload?.issuer_id;
+      const receiverId = payload?.receiver_id;
+      client.emit('newMessage', result);
+      if (receiverId != null) this.server.to(`user_${receiverId}`).emit('newMessage', result);
+      if (issuerId != null) this.server.to(`user_${issuerId}`).except(client.id).emit('newMessage', result);
     } catch (error) {
       this.logger.error('Error sending new message:', error);
       client.emit('error', { message: 'Failed to send message' });

@@ -414,6 +414,14 @@ export class CreateUserDto {
   age?: number;
 
   @ApiProperty({
+    description: 'Fecha de nacimiento del usuario',
+    example: '1995-08-20T00:00:00.000Z',
+    required: false,
+  })
+  @IsOptional()
+  birthdate?: string | Date;
+
+  @ApiProperty({
     description: 'Tipo de usuario',
     enum: UserType,
     example: UserType.client,

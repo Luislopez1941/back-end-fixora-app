@@ -113,10 +113,12 @@ export class SaleService {
       where = { ...where, status: status as SaleStatus };
     }
 
+    // Tope de seguridad: las más recientes primero (índices seller/customer + created_at)
     const sales = await this.prisma.sale.findMany({
       where,
       include: this.saleInclude,
       orderBy: { created_at: 'desc' },
+      take: 500,
     });
 
     const grouped = {

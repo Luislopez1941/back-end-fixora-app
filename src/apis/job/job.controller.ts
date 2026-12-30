@@ -59,8 +59,29 @@ export class JobController {
     status: 200,
     description: 'Trabajos del usuario obtenidos exitosamente',
   })
-  findByUser(@Param('userId') userId: string) {
-    return this.jobService.findByUser(+userId);
+  findByUser(
+    @Param('userId') userId: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.jobService.findByUser(
+      +userId,
+      page ? Number(page) : undefined,
+      limit ? Number(limit) : undefined,
+    );
+  }
+
+  @Get('professional/:professionalId')
+  @ApiOperation({
+    summary: 'Obtener trabajos asignados a un profesional',
+    description: 'Obtiene los trabajos donde el profesional está asignado',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Trabajos del profesional obtenidos exitosamente',
+  })
+  findByProfessional(@Param('professionalId') professionalId: string) {
+    return this.jobService.findByProfessional(+professionalId);
   }
 
   @Post('search-jobs')
@@ -76,6 +97,15 @@ export class JobController {
   @ApiResponse({ status: 400, description: 'Datos inválidos' })
   searchJobs(@Body() searchJobsDto: SearchJobsDto) {
     return this.jobService.searchJobs(searchJobsDto);
+  }
+
+  @Get('home-summary')
+  @ApiOperation({
+    summary: 'Resumen para el Inicio del profesional',
+    description: 'Total de trabajos abiertos, los más recientes (sin imágenes) y cuántos hay por categoría.',
+  })
+  homeSummary(@Query('recent') recent?: string) {
+    return this.jobService.homeSummary(recent ? Number(recent) : 5);
   }
 
   @Get('category')
@@ -145,6 +175,14 @@ export class JobController {
   @ApiResponse({ status: 404, description: 'Trabajo no encontrado' })
   update(@Param('id') id: string, @Body() updateJobDto: UpdateJobDto) {
     return this.jobService.update(+id, updateJobDto);
+  }
+
+  @Put(':id/rating')
+  updateRating(
+    @Param('id') id: string,
+    @Body() body: { rating: number; raterId: number; ratedUserId?: number },
+  ) {
+    return this.jobService.updateJobRating(+id, body.rating, body.raterId, body.ratedUserId);
   }
 
   @Delete('delete/:id')

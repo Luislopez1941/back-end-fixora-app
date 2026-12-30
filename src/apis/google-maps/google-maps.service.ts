@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Client } from '@googlemaps/google-maps-services-js';
+import { AppCacheService } from '../../common/cache/app-cache.service';
 
 export interface LocationData {
   address: string;
@@ -31,8 +32,34 @@ export class GoogleMapsService {
   private readonly logger = new Logger(GoogleMapsService.name);
   private readonly client: Client;
 
-  constructor(private configService: ConfigService) {
-    this.client = new Client({});
+  constructor(
+    private configService: ConfigService,
+    private readonly cache: AppCacheService,
+  ) {
+    // Google nunca debe dejar colgada una petición: 8 s y se responde con error
+    this.client = new Client({ config: { timeout: 8000 } });
+
+    // Las direcciones casi no cambian: se guardan 24 h (más rápido y menos costo de Google).
+    // Coordenadas redondeadas a ~11 m para reutilizar resultados de puntos casi iguales.
+    const DAY = 60 * 60 * 24;
+    const norm = (v: unknown) => String(v ?? '').trim().toLowerCase();
+    const coord = (n: unknown) => (typeof n === 'number' ? n.toFixed(4) : '');
+    this.cache.cacheMethod(this, 'geocodeAddress', (address) => `gmaps:geocode:${norm(address)}`, DAY);
+    this.cache.cacheMethod(this, 'reverseGeocode', (lat, lng) => `gmaps:reverse:${coord(lat)},${coord(lng)}`, DAY);
+    this.cache.cacheMethod(
+      this,
+      'autocompletePlaces',
+      (input, loc) => `gmaps:auto:${norm(input)}:${loc ? `${coord(loc.lat)},${coord(loc.lng)}` : ''}`,
+      DAY,
+    );
+    this.cache.cacheMethod(this, 'getPlaceDetails', (placeId) => `gmaps:place:${placeId}`, DAY);
+    this.cache.cacheMethod(
+      this,
+      'searchAddresses',
+      (query, lat, lng, country) => `gmaps:search:${norm(query)}:${coord(lat)},${coord(lng)}:${norm(country)}`,
+      DAY,
+      (res) => res?.status === 'success' && Array.isArray(res.data) && res.data.length > 0,
+    );
   }
 
   /**
@@ -94,12 +121,14 @@ export class GoogleMapsService {
   /**
    * Convierte coordenadas en una dirección
    */
-  async reverseGeocode(lat: number, lng: number): Promise<string> {
+  async reverseGeocode(lat: number, lng: number): Promise<any> {
     try {
       const apiKey = this.configService.get<string>('API_KEY_GOOGLE');
       if (!apiKey) {
         throw new Error('API_KEY_GOOGLE no está configurada');
       }
+
+      console.log('🔍 Backend reverseGeocode - lat:', lat, 'lng:', lng);
 
       const response = await this.client.reverseGeocode({
         params: {
@@ -108,11 +137,23 @@ export class GoogleMapsService {
         },
       });
 
+      console.log('🔍 Backend reverseGeocode - results:', response.data.results.length);
+
       if (response.data.results.length === 0) {
         throw new Error('No se encontró la dirección para las coordenadas');
       }
 
-      return response.data.results[0].formatted_address;
+      const result = response.data.results[0];
+      console.log('📍 Backend reverseGeocode - RESULTADO COMPLETO DE GOOGLE MAPS:');
+      console.log(JSON.stringify(result, null, 2));
+      console.log('📍 Backend reverseGeocode - address_components:');
+      console.log(JSON.stringify(result.address_components, null, 2));
+      console.log('📍 Backend reverseGeocode - formatted_address:', result.formatted_address);
+      console.log('📍 Backend reverseGeocode - place_id:', result.place_id);
+      console.log('📍 Backend reverseGeocode - geometry:', JSON.stringify(result.geometry, null, 2));
+
+      // Retornar el objeto completo con address_components
+      return result;
     } catch (error) {
       this.logger.error('Error en reverse geocoding:', error);
       throw new Error('Error al obtener la dirección');

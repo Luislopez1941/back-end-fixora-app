@@ -99,14 +99,18 @@ export class GoogleMapsController {
   @ApiQuery({ name: 'lng', description: 'Longitud', example: -86.8515 })
   @ApiResponse({
     status: 200,
-    description: 'Dirección correspondiente a las coordenadas',
-    type: String,
+    description: 'Datos completos de geocodificación incluyendo address_components',
   })
   async reverseGeocode(
     @Query('lat') lat: number,
     @Query('lng') lng: number,
-  ): Promise<string> {
-    return this.googleMapsService.reverseGeocode(lat, lng);
+  ): Promise<any> {
+    console.log('🔍 Controller reverseGeocode - lat:', lat, 'lng:', lng);
+    const result = await this.googleMapsService.reverseGeocode(lat, lng);
+    console.log('🔍 Controller reverseGeocode - tipo de resultado:', typeof result);
+    console.log('🔍 Controller reverseGeocode - resultado completo:', JSON.stringify(result, null, 2));
+    console.log('🔍 Controller reverseGeocode - tiene address_components?', !!result?.address_components);
+    return result;
   }
 
   @Get('search-address')

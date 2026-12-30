@@ -70,12 +70,21 @@ export class NotificationService {
     }
   }
 
-  async findAllByUserId(userId: string) {
+  async findAllByUserId(
+    userId: string,
+    opts: { limit?: number; cursor?: number; unreadOnly?: boolean; types?: string[] } = {},
+  ) {
     try {
-      const notifications = await this.prisma.notification.findMany({
+      const take = Math.min(Math.max(opts.limit || 50, 1), 100);
+      const notificationsQuery = this.prisma.notification.findMany({
         where: {
           user_id: parseInt(userId),
+          ...(opts.cursor ? { id: { lt: opts.cursor } } : {}),
+          // Filtros opcionales: los contadores de pestañas piden solo lo que necesitan
+          ...(opts.unreadOnly ? { is_read: false } : {}),
+          ...(opts.types?.length ? { type: { in: opts.types as any[] } } : {}),
         },
+        take,
         include: {
           fromUser: {
             select: {
@@ -101,13 +110,11 @@ export class NotificationService {
             },
           },
         },
-        orderBy: {
-          created_at: 'desc',
-        },
+        orderBy: { id: 'desc' },
       });
+      // El contador de no leídas va en una consulta aparte (en paralelo), no contando la lista en memoria
+      const [notifications, unreadCount] = await Promise.all([notificationsQuery, this.countUnread(userId)]);
 
-      // Contar notificaciones no leídas
-      const unreadCount = notifications.filter((n) => !n.is_read).length;
 
       return {
         status: 'success',
@@ -116,6 +123,8 @@ export class NotificationService {
           notifications,
           unreadCount,
           total: notifications.length,
+          // Siguiente página: pasar ?cursor=<next_cursor>
+          next_cursor: notifications.length === take ? notifications[notifications.length - 1].id : null,
         },
       };
     } catch (error) {
@@ -298,12 +307,14 @@ export class NotificationService {
     }
   }
 
-  async markAllAsRead(userId: string) {
+  /** Marca como leídas todas (o solo las de ciertos tipos) en una sola consulta. */
+  async markAllAsRead(userId: string, types?: string[]) {
     try {
       const result = await this.prisma.notification.updateMany({
         where: {
           user_id: parseInt(userId),
           is_read: false,
+          ...(types?.length ? { type: { in: types as any[] } } : {}),
         },
         data: {
           is_read: true,

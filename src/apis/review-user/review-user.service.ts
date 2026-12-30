@@ -11,6 +11,54 @@ import { UpdateReviewUserDto } from './dto/update-review-user.dto';
 export class ReviewUserService {
   constructor(private prisma: PrismaService) {}
 
+  private static readonly REVIEWED_USER_SELECT = {
+    id: true,
+    first_name: true,
+    first_surname: true,
+    profilePhoto: true,
+    email: true,
+    type_user: true,
+  };
+
+  /**
+   * Agrega a cada reseña su `reviewedUser` (y opcionalmente su `proposal`) con UNA consulta por tabla,
+   * en lugar de una consulta por reseña (antes: N+1).
+   */
+  private async attachReviewRelations(reviews: any[], withProposal = false) {
+    const userIds = [...new Set(reviews.map((r) => r.user_review_id).filter(Boolean))] as number[];
+    const proposalIds = withProposal
+      ? ([...new Set(reviews.map((r) => r.job_id).filter(Boolean))] as number[])
+      : [];
+
+    const [users, proposals] = await Promise.all([
+      userIds.length
+        ? this.prisma.user.findMany({
+            where: { id: { in: userIds } },
+            select: ReviewUserService.REVIEWED_USER_SELECT,
+          })
+        : Promise.resolve([] as any[]),
+      proposalIds.length
+        ? this.prisma.jobProposal.findMany({
+            where: { id: { in: proposalIds } },
+            include: {
+              user: {
+                select: { id: true, first_name: true, first_surname: true, profilePhoto: true },
+              },
+              message: { select: { id: true, message: true, created_at: true } },
+            },
+          })
+        : Promise.resolve([] as any[]),
+    ]);
+
+    const userById = new Map(users.map((u: any) => [u.id, u]));
+    const proposalById = new Map(proposals.map((p: any) => [p.id, p]));
+    return reviews.map((review) => ({
+      ...review,
+      ...(withProposal ? { proposal: proposalById.get(review.job_id) ?? null } : {}),
+      reviewedUser: userById.get(review.user_review_id) ?? null,
+    }));
+  }
+
   async create(createReviewUserDto: CreateReviewUserDto) {
     try {
       console.log('🔍 DEBUG: Datos recibidos:', createReviewUserDto);
@@ -168,28 +216,7 @@ export class ReviewUserService {
       });
 
       // Obtener información del usuario siendo calificado (user_review_id) si existe
-      const reviewsWithReviewedUser = await Promise.all(
-        reviews.map(async (review: any) => {
-          let reviewedUser: any = null;
-          if (review.user_review_id) {
-            reviewedUser = await this.prisma.user.findUnique({
-              where: { id: review.user_review_id },
-              select: {
-                id: true,
-                first_name: true,
-                first_surname: true,
-                profilePhoto: true,
-                email: true,
-                type_user: true,
-              },
-            });
-          }
-          return {
-            ...review,
-            reviewedUser,
-          };
-        }),
-      );
+      const reviewsWithReviewedUser = await this.attachReviewRelations(reviews, false);
 
       return {
         status: 'success',
@@ -260,28 +287,7 @@ export class ReviewUserService {
       });
 
       // Obtener información del usuario siendo calificado (user_review_id) si existe
-      const reviewsWithReviewedUser = await Promise.all(
-        reviews.map(async (review: any) => {
-          let reviewedUser: any = null;
-          if (review.user_review_id) {
-            reviewedUser = await this.prisma.user.findUnique({
-              where: { id: review.user_review_id },
-              select: {
-                id: true,
-                first_name: true,
-                first_surname: true,
-                profilePhoto: true,
-                email: true,
-                type_user: true,
-              },
-            });
-          }
-          return {
-            ...review,
-            reviewedUser,
-          };
-        }),
-      );
+      const reviewsWithReviewedUser = await this.attachReviewRelations(reviews, false);
 
       return {
         status: 'success',
@@ -307,60 +313,7 @@ export class ReviewUserService {
       });
 
       // Buscar las propuestas relacionadas con las reseñas y el usuario siendo calificado
-      const reviewsWithProposals = await Promise.all(
-        reviews.map(async (review: any) => {
-          let proposal: any = null;
-
-          if (review.job_id) {
-            // Buscar propuestas que tengan relación con este job_id
-            // Como job_id puede ser el ID de la propuesta directamente
-            proposal = await this.prisma.jobProposal.findFirst({
-              where: {
-                id: review.job_id, // Buscar por ID de la propuesta
-              },
-              include: {
-                user: {
-                  select: {
-                    id: true,
-                    first_name: true,
-                    first_surname: true,
-                    profilePhoto: true,
-                  },
-                },
-                message: {
-                  select: {
-                    id: true,
-                    message: true,
-                    created_at: true,
-                  },
-                },
-              },
-            });
-          }
-
-          // Obtener información del usuario siendo calificado
-          let reviewedUser: any = null;
-          if (review.user_review_id) {
-            reviewedUser = await this.prisma.user.findUnique({
-              where: { id: review.user_review_id },
-              select: {
-                id: true,
-                first_name: true,
-                first_surname: true,
-                profilePhoto: true,
-                email: true,
-                type_user: true,
-              },
-            });
-          }
-
-          return {
-            ...review,
-            proposal,
-            reviewedUser,
-          };
-        }),
-      );
+      const reviewsWithProposals = await this.attachReviewRelations(reviews, true);
 
       return {
         status: 'success',

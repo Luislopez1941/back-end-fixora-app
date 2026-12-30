@@ -35,29 +35,23 @@ export class AuthService {
           verified: true,
           has_multiple_companies: true,
           account_type: true,
+          location_place_id: true,
+          location_address: true,
+          location_city: true,
+          location_state: true,
+          location_country: true,
+          location_postal_code: true,
         },
       });
 
       if (!user) {
-        return {
-          status: 'warning',
-          message: 'El correo electrónico no está registrado',
-          user: undefined,
-          token: undefined,
-          type: undefined,
-        };
+        throw new UnauthorizedException('El correo electrónico no está registrado');
       }
 
       // Verificar contraseña
       const isPasswordValid = await bcrypt.compare(password, user.password);
       if (!isPasswordValid) {
-        return {
-          status: 'warning',
-          message: 'La contraseña es incorrecta',
-          user: undefined,
-          token: undefined,
-          type: undefined,
-        };
+        throw new UnauthorizedException('La contraseña es incorrecta');
       }
 
       // Generar token JWT
@@ -81,6 +75,12 @@ export class AuthService {
           type_user: typeUser,
           has_multiple_companies: user.has_multiple_companies,
           account_type: user.account_type ?? null,
+          location_place_id: user.location_place_id,
+          location_address: user.location_address,
+          location_city: user.location_city,
+          location_state: user.location_state,
+          location_country: user.location_country,
+          location_postal_code: user.location_postal_code,
         },
         status: 'success',
         message: 'Login exitoso',
@@ -111,40 +111,28 @@ export class AuthService {
           verified: true,
           has_multiple_companies: true,
           account_type: true,
+          location_place_id: true,
+          location_address: true,
+          location_city: true,
+          location_state: true,
+          location_country: true,
+          location_postal_code: true,
         },
       });
 
       if (!user) {
-        return {
-          status: 'warning',
-          message: 'El correo electrónico no está registrado',
-          user: undefined,
-          token: undefined,
-          type: undefined,
-        };
+        throw new UnauthorizedException('El correo electrónico no está registrado');
       }
 
       // Validar que sea un trabajador
       if (user.type_user !== 'worker') {
-        return {
-          status: 'warning',
-          message: 'El correo electrónico no está registrado',
-          user: undefined,
-          token: undefined,
-          type: undefined,
-        };
+        throw new UnauthorizedException('El correo electrónico no está registrado');
       }
 
       // Verificar contraseña
       const isPasswordValid = await bcrypt.compare(password, user.password);
       if (!isPasswordValid) {
-        return {
-          status: 'warning',
-          message: 'La contraseña es incorrecta',
-          user: undefined,
-          token: undefined,
-          type: undefined,
-        };
+        throw new UnauthorizedException('La contraseña es incorrecta');
       }
 
       // Generar token JWT
@@ -165,12 +153,21 @@ export class AuthService {
           type_user: user.type_user,
           has_multiple_companies: user.has_multiple_companies,
           account_type: user.account_type ?? null,
+          location_place_id: user.location_place_id,
+          location_address: user.location_address,
+          location_city: user.location_city,
+          location_state: user.location_state,
+          location_country: user.location_country,
+          location_postal_code: user.location_postal_code,
         },
         status: 'success',
         message: 'Login exitoso',
         token,
       };
     } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
       throw new BadRequestException('Error al procesar el login');
     }
   }
@@ -192,40 +189,28 @@ export class AuthService {
           verified: true,
           has_multiple_companies: true,
           account_type: true,
+          location_place_id: true,
+          location_address: true,
+          location_city: true,
+          location_state: true,
+          location_country: true,
+          location_postal_code: true,
         },
       });
 
       if (!user) {
-        return {
-          status: 'warning',
-          message: 'El correo electrónico no está registrado',
-          user: undefined,
-          token: undefined,
-          type: undefined,
-        };
+        throw new UnauthorizedException('El correo electrónico no está registrado');
       }
 
       // Validar que sea un cliente
       if (user.type_user !== 'client') {
-        return {
-          status: 'warning',
-          message: 'El correo electrónico no está registrado',
-          user: undefined,
-          token: undefined,
-          type: undefined,
-        };
+        throw new UnauthorizedException('El correo electrónico no está registrado');
       }
 
       // Verificar contraseña
       const isPasswordValid = await bcrypt.compare(password, user.password);
       if (!isPasswordValid) {
-        return {
-          status: 'warning',
-          message: 'La contraseña es incorrecta',
-          user: undefined,
-          token: undefined,
-          type: undefined,
-        };
+        throw new UnauthorizedException('La contraseña es incorrecta');
       }
 
       // Generar token JWT
@@ -246,13 +231,53 @@ export class AuthService {
           type_user: user.type_user,
           has_multiple_companies: user.has_multiple_companies,
           account_type: user.account_type ?? null,
+          location_place_id: user.location_place_id,
+          location_address: user.location_address,
+          location_city: user.location_city,
+          location_state: user.location_state,
+          location_country: user.location_country,
+          location_postal_code: user.location_postal_code,
         },
         status: 'success',
         message: 'Login exitoso',
         token,
       };
     } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
       throw new BadRequestException('Error al procesar el login');
     }
+  }
+
+  async changePassword(
+    userId: number,
+    currentPassword: string,
+    newPassword: string,
+  ): Promise<{ status: string; message: string }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, password: true },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException('Usuario no encontrado');
+    }
+
+    const isPasswordValid = await bcrypt.compare(currentPassword, user.password);
+    if (!isPasswordValid) {
+      throw new UnauthorizedException('La contraseña actual es incorrecta');
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { password: hashedPassword },
+    });
+
+    return {
+      status: 'success',
+      message: 'Contraseña actualizada correctamente',
+    };
   }
 }

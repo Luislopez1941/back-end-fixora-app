@@ -30,12 +30,22 @@ import { DashboardModule } from './apis/fixora-worker/dashboard/dashboard.module
 import { IncomeModule } from './apis/fixora-worker/income/income.module';
 import { WorkExtraItemModule } from './apis/work-extra-item/work-extra-item.module';
 import { ErpIntegrationModule } from './apis/erp-integration/erp-integration.module';
+import { LoyaltyProgramModule } from './apis/loyalty-program/loyalty-program.module';
+import { WalletModule } from './apis/wallet/wallet.module';
+import { PromotionsModule } from './apis/promotions/promotions.module';
+import { SyncOutboxModule } from './apis/sync-outbox/sync-outbox.module';
+import { CoreModule } from './common/core.module';
+
+import { MarketplaceModule } from './apis/marketplace/marketplace.module';
+import { InventoryModule } from './apis/inventory/inventory.module';
+import { CustomerOrdersModule } from './apis/customer-orders/customer-orders.module';
 
 @Module({
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
     }),
+    CoreModule,
     PrismaModule,
     AuthModule,
     UserModule,
@@ -64,6 +74,13 @@ import { ErpIntegrationModule } from './apis/erp-integration/erp-integration.mod
     IncomeModule,
     WorkExtraItemModule,
     ErpIntegrationModule,
+    LoyaltyProgramModule,
+    WalletModule,
+    PromotionsModule,
+    SyncOutboxModule,
+    MarketplaceModule,
+    InventoryModule,
+    CustomerOrdersModule,
   ],
   controllers: [AppController],
   providers: [AppService],

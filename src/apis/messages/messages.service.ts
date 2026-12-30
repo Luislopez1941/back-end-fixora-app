@@ -1095,25 +1095,17 @@ export class MessagesService {
           });
 
           if (proposal) {
-            // Actualizar paid_jobs del issuer (quien emitió la propuesta)
-            await this.prisma.user.update({
-              where: { id: proposal.issuer_id },
-              data: {
-                paid_jobs: {
-                  increment: 1,
-                },
-              },
-            });
-
-            // Actualizar finished_works del receiver (quien recibió la propuesta)
-            await this.prisma.user.update({
-              where: { id: proposal.receiver_id },
-              data: {
-                finished_works: {
-                  increment: 1,
-                },
-              },
-            });
+            // paid_jobs del issuer y finished_works del receiver, en paralelo
+            await Promise.all([
+              this.prisma.user.update({
+                where: { id: proposal.issuer_id },
+                data: { paid_jobs: { increment: 1 } },
+              }),
+              this.prisma.user.update({
+                where: { id: proposal.receiver_id },
+                data: { finished_works: { increment: 1 } },
+              }),
+            ]);
           }
         }
 

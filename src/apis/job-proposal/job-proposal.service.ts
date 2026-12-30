@@ -6,22 +6,19 @@ import { NotificationService } from '../notification/notification.service';
 import { GoogleMapsService } from '../google-maps/google-maps.service';
 import { CreateJobProposalDto } from './dto/create-job-proposal.dto';
 import { UpdateJobProposalDto } from './dto/update-job-proposal.dto';
+import { SocketGateway } from '../socket/socket.gateway';
+import { JobQueueService } from '../../common/jobs/job-queue.service';
+import { NOTIFICATION_DELIVERY_JOB } from '../socket/notification-delivery.job';
 
-/** Pendientes / recibidas — tab Propuestas (profesional) */
+/** Pendientes / recibidas / historial — tab Propuestas (profesional) */
 const PROFESSIONAL_PROPOSAL_STATUSES: ProposalStatus[] = [
   ProposalStatus.active,
   ProposalStatus.canceled,
+  ProposalStatus.accepted,
 ];
 
-/** Aceptadas / en ejecución — tab Trabajos (profesional) */
-const PROFESSIONAL_JOB_STATUSES: ProposalStatus[] = [
-  ProposalStatus.accepted,
-  ProposalStatus.completed_work,
-  ProposalStatus.finished_work,
-  ProposalStatus.payment_pending,
-  ProposalStatus.confirmed_payment,
-  ProposalStatus.payment_completed,
-];
+/** Trabajos reales — tab Trabajos (profesional) */
+const PROFESSIONAL_JOB_STATUSES: ProposalStatus[] = [ProposalStatus.accepted];
 
 @Injectable()
 export class JobProposalService {
@@ -30,7 +27,26 @@ export class JobProposalService {
     private supabaseStorage: SupabaseStorageService,
     private notificationService: NotificationService,
     private googleMapsService: GoogleMapsService,
+    private socketGateway: SocketGateway,
+    private jobs: JobQueueService,
   ) {}
+
+  /** Avisa en tiempo real al receptor de la propuesta (badge de Trabajos en fixora_worker y contador de notificaciones). */
+  private async emitProposalNotification(
+    receiverId: number,
+    notification: unknown,
+  ) {
+    try {
+      await this.socketGateway.sendToUser(
+        String(receiverId),
+        'new-notification',
+        notification,
+      );
+      await this.socketGateway.emitUnreadCount(receiverId);
+    } catch (error) {
+      console.error('⚠️ Error al emitir la notificación de propuesta:', error);
+    }
+  }
 
   private async resolveProposalLocation(dto: CreateJobProposalDto) {
     const lat = dto.location_lat;
@@ -44,7 +60,20 @@ export class JobProposalService {
     let address = dto.location_address?.trim() || null;
     if (!address) {
       try {
-        address = await this.googleMapsService.reverseGeocode(lat, lng);
+        const geocodeResult = await this.googleMapsService.reverseGeocode(
+          lat,
+          lng,
+        );
+        if (
+          typeof geocodeResult === 'object' &&
+          geocodeResult?.formatted_address
+        ) {
+          address = geocodeResult.formatted_address;
+        } else if (typeof geocodeResult === 'string') {
+          address = geocodeResult;
+        } else {
+          address = null;
+        }
       } catch {
         address = null;
       }
@@ -54,7 +83,6 @@ export class JobProposalService {
       location_lat: lat,
       location_lng: lng,
       location_address: address,
-      location_note: dto.location_note?.trim() || null,
     };
   }
 
@@ -92,6 +120,91 @@ export class JobProposalService {
           message: 'Uno o ambos usuarios no existen',
           data: null,
         };
+      }
+
+      // Si hay job_id, verificar si ya existe una propuesta de este profesional para este trabajo
+      if (createJobProposalDto.job_id) {
+        const existingProposal = await this.prisma.jobProposal.findFirst({
+          where: {
+            job_id: createJobProposalDto.job_id,
+            issuer_id: createJobProposalDto.issuer_id,
+            status: {
+              in: ['active', 'accepted'],
+            },
+          },
+          include: {
+            message: true,
+          },
+        });
+
+        if (existingProposal) {
+          console.log(
+            '⚠️ Ya existe una propuesta activa para este trabajo, actualizando...',
+          );
+          // Actualizar la propuesta existente
+          const updatedProposal = await this.prisma.jobProposal.update({
+            where: { id: existingProposal.id },
+            data: {
+              description: createJobProposalDto.description,
+              price_total: createJobProposalDto.price_total,
+              currency: createJobProposalDto.currency,
+              // accepts_payment_methods eliminado del modelo simplificado
+              updated_at: new Date(),
+            },
+            include: {
+              message: {
+                include: {
+                  issuer: {
+                    select: {
+                      id: true,
+                      first_name: true,
+                      first_surname: true,
+                      email: true,
+                      profilePhoto: true,
+                      type_user: true,
+                    },
+                  },
+                  receiver: {
+                    select: {
+                      id: true,
+                      first_name: true,
+                      first_surname: true,
+                      email: true,
+                      profilePhoto: true,
+                      type_user: true,
+                    },
+                  },
+                },
+              },
+              user: {
+                select: {
+                  id: true,
+                  first_name: true,
+                  first_surname: true,
+                  email: true,
+                  profilePhoto: true,
+                  type_user: true,
+                },
+              },
+            },
+          });
+
+          // También actualizar el mensaje del chat
+          await this.prisma.message.update({
+            where: { id: existingProposal.message_id },
+            data: {
+              message:
+                createJobProposalDto.description || 'Propuesta actualizada',
+              updated_at: new Date(),
+            },
+          });
+
+          return {
+            status: 'success',
+            message: 'Propuesta actualizada correctamente',
+            data: updatedProposal,
+          };
+        }
       }
 
       // Buscar chat existente entre estos dos usuarios
@@ -156,7 +269,8 @@ export class JobProposalService {
 
       console.log('🔍 DEBUG: Mensaje creado con ID:', message.id);
 
-      const locationData = await this.resolveProposalLocation(createJobProposalDto);
+      const locationData =
+        await this.resolveProposalLocation(createJobProposalDto);
 
       // Ahora crear la propuesta con el message_id correcto
       console.log('🔍 DEBUG: Creando job proposal con message_id:', message.id);
@@ -164,16 +278,17 @@ export class JobProposalService {
       const jobProposal = await this.prisma.jobProposal.create({
         data: {
           message_id: message.id,
+          job_id: createJobProposalDto.job_id,
           user_id: createJobProposalDto.user_id,
           issuer_id: createJobProposalDto.issuer_id,
           receiver_id: createJobProposalDto.receiver_id,
           title: createJobProposalDto.title,
           description: createJobProposalDto.description,
           images: {}, // Inicialmente vacío
-          status: createJobProposalDto.status || 'active',
+          status: 'active',
           price_total: createJobProposalDto.price_total,
           currency: createJobProposalDto.currency,
-          accepts_payment_methods: createJobProposalDto.accepts_payment_methods,
+          last_editor_id: createJobProposalDto.issuer_id,
           ...locationData,
         },
         include: {
@@ -273,20 +388,23 @@ export class JobProposalService {
             console.log(
               '🔔 Creando notificación para el receptor de la propuesta...',
             );
-            await this.notificationService.create({
-              user_id: createJobProposalDto.receiver_id, // El que recibe la propuesta
-              from_user_id: createJobProposalDto.issuer_id, // El que envía la propuesta
-              type: 'proposal_received',
-              title: 'Nueva propuesta recibida',
-              message: `Has recibido una nueva propuesta: ${createJobProposalDto.title}`,
-              is_read: false,
-              proposal_id: updatedProposal.id, // Relacionar con la propuesta
-              metadata: {
-                proposal_id: updatedProposal.id,
-                message_id: message.id,
-                chat_id: chat.id,
-                issuer_id: createJobProposalDto.issuer_id,
-                receiver_id: createJobProposalDto.receiver_id,
+            await this.jobs.enqueue(NOTIFICATION_DELIVERY_JOB, {
+              realtime: true,
+              notification: {
+                user_id: createJobProposalDto.receiver_id, // El que recibe la propuesta
+                from_user_id: createJobProposalDto.issuer_id, // El que envía la propuesta
+                type: 'proposal_received',
+                title: 'Nueva propuesta recibida',
+                message: `Has recibido una nueva propuesta: ${createJobProposalDto.title}`,
+                is_read: false,
+                proposal_id: updatedProposal.id, // Relacionar con la propuesta
+                metadata: {
+                  proposal_id: updatedProposal.id,
+                  message_id: message.id,
+                  chat_id: chat.id,
+                  issuer_id: createJobProposalDto.issuer_id,
+                  receiver_id: createJobProposalDto.receiver_id,
+                },
               },
             });
             console.log('✅ Notificación creada para el receptor');
@@ -329,20 +447,23 @@ export class JobProposalService {
         console.log(
           '🔔 Creando notificación para el receptor de la propuesta...',
         );
-        await this.notificationService.create({
-          user_id: createJobProposalDto.receiver_id, // El que recibe la propuesta
-          from_user_id: createJobProposalDto.issuer_id, // El que envía la propuesta
-          type: 'proposal_received',
-          title: 'Nueva propuesta recibida',
-          message: `Has recibido una nueva propuesta: ${createJobProposalDto.title}`,
-          is_read: false,
-          proposal_id: jobProposal.id, // Relacionar con la propuesta
-          metadata: {
-            proposal_id: jobProposal.id,
-            message_id: message.id,
-            chat_id: chat.id,
-            issuer_id: createJobProposalDto.issuer_id,
-            receiver_id: createJobProposalDto.receiver_id,
+        await this.jobs.enqueue(NOTIFICATION_DELIVERY_JOB, {
+          realtime: true,
+          notification: {
+            user_id: createJobProposalDto.receiver_id, // El que recibe la propuesta
+            from_user_id: createJobProposalDto.issuer_id, // El que envía la propuesta
+            type: 'proposal_received',
+            title: 'Nueva propuesta recibida',
+            message: `Has recibido una nueva propuesta: ${createJobProposalDto.title}`,
+            is_read: false,
+            proposal_id: jobProposal.id, // Relacionar con la propuesta
+            metadata: {
+              proposal_id: jobProposal.id,
+              message_id: message.id,
+              chat_id: chat.id,
+              issuer_id: createJobProposalDto.issuer_id,
+              receiver_id: createJobProposalDto.receiver_id,
+            },
           },
         });
         console.log('✅ Notificación creada para el receptor');
@@ -472,7 +593,7 @@ export class JobProposalService {
         };
       }
 
-      if (status === 'confirmed_payment') {
+      if (status === 'accepted') {
         // Obtener la propuesta con los IDs de los usuarios
         const proposal = await this.prisma.jobProposal.findUnique({
           where: { id: proposalId },
@@ -483,62 +604,105 @@ export class JobProposalService {
         });
 
         if (proposal) {
-          // Actualizar paid_jobs del issuer (quien emitió la propuesta)
-          await this.prisma.user.update({
-            where: { id: proposal.issuer_id },
-            data: {
-              paid_jobs: {
-                increment: 1,
-              },
-            },
-          });
-
-          // Actualizar finished_works del receiver (quien recibió la propuesta)
-          await this.prisma.user.update({
-            where: { id: proposal.receiver_id },
-            data: {
-              finished_works: {
-                increment: 1,
-              },
-            },
-          });
+          // paid_jobs del issuer y finished_works del receiver, en paralelo
+          await Promise.all([
+            this.prisma.user.update({
+              where: { id: proposal.issuer_id },
+              data: { paid_jobs: { increment: 1 } },
+            }),
+            this.prisma.user.update({
+              where: { id: proposal.receiver_id },
+              data: { finished_works: { increment: 1 } },
+            }),
+          ]);
         }
       }
 
-      if (status === 'rating_status' && rating && raterId && ratedUserId) {
+      let updatedProposal: any = null;
+      let updatedUser: any = null;
+      let actualProposalId = proposalId;
+      let effectiveRatedUserId = ratedUserId;
+
+      if (status === 'rating_status' && rating && raterId) {
         console.log(
-          `🔄 Procesando rating_status para propuesta ${proposalId} con rating ${rating}, raterId ${raterId}, ratedUserId ${ratedUserId}`,
+          `🔄 Procesando rating_status para propuesta/job ${proposalId} con rating ${rating}, raterId ${raterId}, ratedUserId ${ratedUserId}`,
         );
 
         // Obtener la propuesta para determinar quién es el cliente y quién el trabajador
-        const proposal = await this.prisma.jobProposal.findUnique({
+        let proposal = await this.prisma.jobProposal.findUnique({
           where: { id: proposalId },
-          select: { issuer_id: true, receiver_id: true },
+          select: {
+            id: true,
+            issuer_id: true,
+            receiver_id: true,
+            job_id: true,
+          },
         });
 
+        // Si no se encuentra por ID, buscar por job_id (el frontend envía jobId)
         if (!proposal) {
-          throw new Error(`Propuesta ${proposalId} no encontrada`);
+          console.log(
+            `🔍 Propuesta ${proposalId} no encontrada directamente, buscando por job_id...`,
+          );
+          const proposalsByJob = await this.prisma.jobProposal.findMany({
+            where: { job_id: proposalId },
+            select: {
+              id: true,
+              issuer_id: true,
+              receiver_id: true,
+              job_id: true,
+            },
+            take: 1,
+          });
+          proposal = proposalsByJob[0] || null;
+          if (proposal) {
+            console.log(`✅ Propuesta encontrada por job_id: ${proposal.id}`);
+            actualProposalId = proposal.id; // Actualizar para usarlo después
+          }
         }
 
-        // Determinar si el raterId es el cliente (issuer) o el trabajador (receiver)
-        const isRaterClient = raterId === proposal.issuer_id;
-        const isRaterWorker = raterId === proposal.receiver_id;
+        if (!proposal) {
+          throw new Error(`Propuesta o trabajo ${proposalId} no encontrado`);
+        }
 
-        if (!isRaterClient && !isRaterWorker) {
+        // Determinar quién califica:
+        // - issuer = profesional (quien envió la propuesta)
+        // - receiver = cliente (quien recibió la propuesta)
+        const isRaterIssuer = raterId === proposal.issuer_id; // Profesional califica
+        const isRaterReceiver = raterId === proposal.receiver_id; // Cliente califica
+
+        if (!isRaterIssuer && !isRaterReceiver) {
           throw new Error(
             `El usuario ${raterId} no está autorizado para calificar esta propuesta`,
           );
         }
 
+        // Determinar ratedUserId automáticamente si no se proporcionó
+        if (!effectiveRatedUserId || effectiveRatedUserId === 0) {
+          if (isRaterReceiver) {
+            // Cliente califica al profesional (issuer)
+            effectiveRatedUserId = proposal.issuer_id;
+            console.log(
+              `👤 ratedUserId determinado: profesional (issuer) = ${effectiveRatedUserId}`,
+            );
+          } else if (isRaterIssuer) {
+            // Profesional califica al cliente (receiver)
+            effectiveRatedUserId = proposal.receiver_id;
+            console.log(
+              `👤 ratedUserId determinado: cliente (receiver) = ${effectiveRatedUserId}`,
+            );
+          }
+        }
+
         console.log(
-          `👤 RaterId ${raterId} es ${isRaterClient ? 'CLIENTE (issuer)' : 'TRABAJADOR (receiver)'}`,
+          `👤 RaterId ${raterId} es ${isRaterIssuer ? 'PROFESIONAL (issuer)' : 'CLIENTE (receiver)'}`,
         );
 
         // Verificar si ya existe una reseña para esta propuesta
         const existingReview = await this.prisma.review.findFirst({
           where: {
             user_id: raterId,
-            job_id: proposalId,
+            job_id: actualProposalId,
           },
         });
 
@@ -557,8 +721,8 @@ export class JobProposalService {
           review = await this.prisma.review.create({
             data: {
               user_id: raterId, // Quien está calificando
-              user_review_id: ratedUserId, // Usuario siendo calificado
-              job_id: proposalId,
+              user_review_id: effectiveRatedUserId, // Usuario siendo calificado
+              job_id: actualProposalId,
               comment: `Calificación automática del trabajo`,
             },
           });
@@ -567,12 +731,12 @@ export class JobProposalService {
 
         // Obtener el usuario actual para calcular el nuevo promedio
         const currentUser = await this.prisma.user.findUnique({
-          where: { id: ratedUserId },
+          where: { id: effectiveRatedUserId },
           select: { rating: true, reviewsCount: true },
         });
 
         if (!currentUser) {
-          throw new Error(`Usuario ${ratedUserId} no encontrado`);
+          throw new Error(`Usuario ${effectiveRatedUserId} no encontrado`);
         }
 
         console.log(
@@ -591,8 +755,8 @@ export class JobProposalService {
         );
 
         // Actualizar el rating promedio del usuario que recibe la calificación
-        const updatedUser = await this.prisma.user.update({
-          where: { id: ratedUserId },
+        updatedUser = await this.prisma.user.update({
+          where: { id: effectiveRatedUserId },
           data: {
             rating: roundedRating,
             reviewsCount: newReviewsCount,
@@ -608,30 +772,59 @@ export class JobProposalService {
           `✅ Usuario actualizado - ID: ${updatedUser.id}, Rating promedio: ${updatedUser.rating}, Total reseñas: ${updatedUser.reviewsCount}`,
         );
 
-        // Actualizar el rating_status correspondiente según si es cliente o trabajador
-        if (isRaterClient) {
+        // Actualizar el rating_status correspondiente:
+        // - rating_reviewer = calificación del CLIENTE al profesional
+        // - rating_receiver = calificación del PROFESIONAL al cliente
+        if (isRaterReceiver) {
+          // Cliente califica al profesional
           await this.prisma.$executeRaw`
             UPDATE "JobProposal" 
             SET rating_status_reviwer = true, rating_reviewer = ${rating}
-            WHERE id = ${proposalId}
+            WHERE id = ${actualProposalId}
           `;
           console.log(
-            `✅ Rating status del CLIENTE actualizado para propuesta ${proposalId} con rating ${rating}`,
+            `✅ CLIENTE calificó al profesional: rating_reviewer = ${rating}`,
           );
-        } else if (isRaterWorker) {
+        } else if (isRaterIssuer) {
+          // Profesional califica al cliente
           await this.prisma.$executeRaw`
             UPDATE "JobProposal" 
             SET rating_status_receiver = true, rating_receiver = ${rating}
-            WHERE id = ${proposalId}
+            WHERE id = ${actualProposalId}
           `;
           console.log(
-            `✅ Rating status del TRABAJADOR actualizado para propuesta ${proposalId} con rating ${rating}`,
+            `✅ PROFESIONAL calificó al cliente: rating_receiver = ${rating}`,
           );
         }
 
+        // También actualizar el Job relacionado si existe
+        const proposalForJob = await this.prisma.jobProposal.findUnique({
+          where: { id: actualProposalId },
+          select: { job_id: true },
+        });
+        if (proposalForJob?.job_id) {
+          if (isRaterReceiver) {
+            await this.prisma.job.update({
+              where: { id: proposalForJob.job_id },
+              data: { rating_status_reviwer: true, rating_reviewer: rating },
+            });
+            console.log(
+              `✅ Job ${proposalForJob.job_id} actualizado con rating_reviewer = ${rating}`,
+            );
+          } else if (isRaterIssuer) {
+            await this.prisma.job.update({
+              where: { id: proposalForJob.job_id },
+              data: { rating_status_receiver: true, rating_receiver: rating },
+            });
+            console.log(
+              `✅ Job ${proposalForJob.job_id} actualizado con rating_receiver = ${rating}`,
+            );
+          }
+        }
+
         // Verificar que se actualizó correctamente
-        const updatedProposal = await this.prisma.jobProposal.findUnique({
-          where: { id: proposalId },
+        updatedProposal = await this.prisma.jobProposal.findUnique({
+          where: { id: actualProposalId },
           select: {
             id: true,
             rating_status_reviwer: true,
@@ -643,19 +836,29 @@ export class JobProposalService {
 
         if (updatedProposal) {
           console.log(
-            `✅ Propuesta actualizada - ID: ${updatedProposal.id}, Rating Status Cliente: ${updatedProposal.rating_status_reviwer}, Rating Status Trabajador: ${updatedProposal.rating_status_receiver}`,
+            `✅ Propuesta actualizada - ID: ${updatedProposal.id}, Cliente calificó: ${updatedProposal.rating_status_reviwer}, Profesional calificó: ${updatedProposal.rating_status_receiver}`,
           );
           console.log(
-            `📊 Ratings - Cliente: ${updatedProposal.rating_reviewer}, Trabajador: ${updatedProposal.rating_receiver}`,
+            `📊 Ratings - Cliente al profesional: ${updatedProposal.rating_reviewer}, Profesional al cliente: ${updatedProposal.rating_receiver}`,
           );
           console.log(
-            `🎯 RESUMEN: Usuario ${ratedUserId} ahora tiene rating ${updatedUser.rating}, Propuesta ${proposalId} tiene rating del ${isRaterClient ? 'CLIENTE' : 'TRABAJADOR'}: ${rating}`,
+            `🎯 RESUMEN: Usuario ${effectiveRatedUserId} ahora tiene rating ${updatedUser.rating}, Propuesta ${actualProposalId} tiene rating del ${isRaterReceiver ? 'CLIENTE' : 'PROFESIONAL'}: ${rating}`,
           );
         } else {
           console.log(
-            `❌ Error: No se pudo encontrar la propuesta ${proposalId} después de la actualización`,
+            `❌ Warning: No se pudo encontrar la propuesta ${actualProposalId} después de la actualización`,
           );
         }
+
+        // Retornar resultado del rating sin actualizar status
+        return {
+          status: 'success',
+          message: 'Rating actualizado exitosamente',
+          data: {
+            proposal: updatedProposal,
+            user: updatedUser,
+          },
+        };
       }
 
       // Solo actualizar el status si NO es rating_status
@@ -667,7 +870,7 @@ export class JobProposalService {
         updateData.status = status as any; // Cast to ProposalStatus enum
       }
 
-      const updatedProposal = await this.prisma.jobProposal.update({
+      updatedProposal = await this.prisma.jobProposal.update({
         where: { id: proposalId },
         data: updateData,
         include: {
@@ -729,58 +932,40 @@ export class JobProposalService {
     }
   }
 
-  async getUserProposals(userId: number) {
-    try {
-      const proposals = await this.prisma.jobProposal.findMany({
-        where: {
-          issuer_id: userId,
+  /** Campos de la lista de propuestas del cliente (compartido por la lista y su historial paginado). */
+  private userProposalListSelect(): any {
+    return {
+      id: true,
+      message_id: true,
+      user_id: true,
+      issuer_id: true,
+      receiver_id: true,
+      title: true,
+      description: true,
+      images: true,
+      status: true,
+      created_at: true,
+      updated_at: true,
+      price_total: true,
+      currency: true,
+      last_editor_id: true,
+      _count: {
+        select: {
+          workExtraItems: true,
         },
+      },
+      workExtraItems: {
         select: {
           id: true,
-          message_id: true,
-          user_id: true,
-          issuer_id: true,
-          receiver_id: true,
           title: true,
-          description: true,
-          images: true,
-          status: true,
-          created_at: true,
-          updated_at: true,
-          rating_status_reviwer: true,
-          rating_status_receiver: true,
-          review_status_reviewer: true,
-          review_status_receiver: true,
-          rating_reviewer: true, // Calificación del cliente
-          rating_receiver: true, // Calificación del trabajador
-          price_total: true,
-          currency: true,
-          accepts_payment_methods: true,
-          message: {
-            include: {
-              issuer: {
-                select: {
-                  id: true,
-                  first_name: true,
-                  first_surname: true,
-                  email: true,
-                  profilePhoto: true,
-                  type_user: true,
-                },
-              },
-              receiver: {
-                select: {
-                  id: true,
-                  first_name: true,
-                  first_surname: true,
-                  email: true,
-                  profilePhoto: true,
-                  type_user: true,
-                },
-              },
-            },
-          },
-          user: {
+          unit_price: true,
+          quantity: true,
+          purchased_by: true,
+        },
+      },
+      message: {
+        include: {
+          issuer: {
             select: {
               id: true,
               first_name: true,
@@ -790,14 +975,79 @@ export class JobProposalService {
               type_user: true,
             },
           },
-        } as any,
-        orderBy: { created_at: 'desc' },
-      });
+          receiver: {
+            select: {
+              id: true,
+              first_name: true,
+              first_surname: true,
+              email: true,
+              profilePhoto: true,
+              type_user: true,
+            },
+          },
+        },
+      },
+      user: {
+        select: {
+          id: true,
+          first_name: true,
+          first_surname: true,
+          email: true,
+          profilePhoto: true,
+          type_user: true,
+        },
+      },
+    };
+  }
 
+  /**
+   * Propuestas del cliente.
+   * - Sin `historyLimit`: todas (compatibilidad).
+   * - Con `historyLimit`: activas y canceladas completas + solo las N aceptadas más recientes
+   *   (sin imágenes, que la lista no usa); el resto con getUserProposalsHistory.
+   */
+  async getUserProposals(userId: number, historyLimit?: number) {
+    try {
+      const participant = {
+        OR: [{ issuer_id: userId }, { receiver_id: userId }],
+      };
+      const select = this.userProposalListSelect();
+
+      if (!historyLimit) {
+        const proposals = await this.prisma.jobProposal.findMany({
+          where: participant,
+          select,
+          orderBy: { created_at: 'desc' },
+        });
+        return {
+          status: 'success',
+          message: `Se encontraron ${proposals.length} propuestas`,
+          data: proposals,
+        };
+      }
+
+      const take = Math.min(Math.max(historyLimit, 1), 50);
+      const { images: _images, ...listSelect } = select;
+      const openStatuses = [ProposalStatus.active, ProposalStatus.canceled];
+      const [open, history] = await Promise.all([
+        this.prisma.jobProposal.findMany({
+          where: { AND: [participant, { status: { in: openStatuses } }] },
+          select: listSelect,
+          orderBy: { created_at: 'desc' },
+        }),
+        this.prisma.jobProposal.findMany({
+          where: { AND: [participant, { status: { notIn: openStatuses } }] },
+          select: listSelect,
+          orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+          take: take + 1,
+        }),
+      ]);
+      const proposals = [...open, ...history.slice(0, take)];
       return {
         status: 'success',
         message: `Se encontraron ${proposals.length} propuestas`,
         data: proposals,
+        history: { limit: take, has_more: history.length > take },
       };
     } catch (error) {
       console.error('Error al obtener propuestas:', error);
@@ -809,46 +1059,211 @@ export class JobProposalService {
     }
   }
 
-  async getProfessionalProposals(userId: number) {
+  /** Siguientes páginas del historial (propuestas aceptadas) del cliente, más recientes primero. */
+  async getUserProposalsHistory(userId: number, page = 1, limit = 20) {
+    try {
+      const take = Math.min(Math.max(limit || 20, 1), 50);
+      const currentPage = Math.max(page || 1, 1);
+      const { images: _images, ...listSelect } = this.userProposalListSelect();
+      const rows = await this.prisma.jobProposal.findMany({
+        where: {
+          AND: [
+            { OR: [{ issuer_id: userId }, { receiver_id: userId }] },
+            {
+              status: {
+                notIn: [ProposalStatus.active, ProposalStatus.canceled],
+              },
+            },
+          ],
+        },
+        select: listSelect,
+        orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+        skip: (currentPage - 1) * take,
+        take: take + 1,
+      });
+      return {
+        status: 'success',
+        message: 'Historial obtenido',
+        data: {
+          items: rows.slice(0, take),
+          page: currentPage,
+          limit: take,
+          has_more: rows.length > take,
+        },
+      };
+    } catch (error) {
+      console.error('Error al obtener historial de propuestas:', error);
+      return {
+        status: 'error',
+        message: 'Error al obtener el historial',
+        data: null,
+      };
+    }
+  }
+
+  /** Etapas en las que un trabajo sigue "activo" para el profesional (las demás van al historial). */
+  private static readonly ACTIVE_JOB_STATUSES = [
+    'accepted',
+    'in_progress',
+    'completed_work',
+    'finished_work',
+    'payment_pending',
+  ] as const;
+
+  private professionalJobInclude() {
+    return {
+      user: {
+        select: {
+          id: true,
+          first_name: true,
+          first_surname: true,
+          email: true,
+          profilePhoto: true,
+          type_user: true,
+          phone: true,
+        },
+      },
+      _count: {
+        select: {
+          workExtraItems: true,
+        },
+      },
+    };
+  }
+
+  /**
+   * Propuestas y trabajos del profesional.
+   * - Sin `historyLimit`: devuelve todo (compatibilidad con clientes anteriores).
+   * - Con `historyLimit`: lo activo completo (es poco y alimenta contadores) y del historial
+   *   solo los `historyLimit` más recientes; el resto se pide con getProfessionalHistory.
+   */
+  async getProfessionalProposals(userId: number, historyLimit?: number) {
     try {
       const participantFilter = {
         OR: [{ receiver_id: userId }, { issuer_id: userId }],
       };
+      const jobParticipantFilter = {
+        OR: [
+          { assigned_professional_id: userId },
+          { receiver_id: userId },
+          { issuer_id: userId },
+        ],
+      };
 
-      const select = this.jobProposalListSelect();
+      // Listado sin imágenes (el detalle de la propuesta las trae); propuestas y trabajos en paralelo
+      const { images: _images, ...select } = this.jobProposalListSelect();
+      const include = this.professionalJobInclude();
 
-      const [proposalRows, jobRows] = await Promise.all([
-        this.prisma.jobProposal.findMany({
-          where: {
-            AND: [
-              participantFilter,
-              { status: { in: [...PROFESSIONAL_PROPOSAL_STATUSES] } },
-            ],
+      if (!historyLimit) {
+        const [proposalRows, jobRows] = await Promise.all([
+          this.prisma.jobProposal.findMany({
+            where: {
+              AND: [
+                participantFilter,
+                { status: { in: [...PROFESSIONAL_PROPOSAL_STATUSES] } },
+              ],
+            },
+            select,
+            orderBy: { created_at: 'desc' },
+          }) as Promise<any[]>,
+          this.prisma.job.findMany({
+            where: jobParticipantFilter,
+            omit: { images: true },
+            include,
+            orderBy: { created_at: 'desc' },
+          }),
+        ]);
+
+        return {
+          status: 'success',
+          message: `${proposalRows.length} propuestas, ${jobRows.length} trabajos`,
+          data: {
+            proposals: proposalRows,
+            jobs: jobRows,
+            counts: {
+              proposals: proposalRows.length,
+              jobs: jobRows.length,
+            },
           },
-          select,
-          orderBy: { created_at: 'desc' },
-        }),
-        this.prisma.jobProposal.findMany({
-          where: {
-            AND: [
-              participantFilter,
-              { status: { in: [...PROFESSIONAL_JOB_STATUSES] } },
-            ],
-          },
-          select,
-          orderBy: { created_at: 'desc' },
-        }),
-      ]);
+        };
+      }
+
+      const take = Math.min(Math.max(historyLimit, 1), 50);
+      const activeJobStatuses = [
+        ...JobProposalService.ACTIVE_JOB_STATUSES,
+      ] as any[];
+      const historyProposalStatuses = PROFESSIONAL_PROPOSAL_STATUSES.filter(
+        (st) => st !== ProposalStatus.active,
+      );
+
+      const [activeProposals, historyProposals, activeJobs, historyJobs] =
+        await Promise.all([
+          this.prisma.jobProposal.findMany({
+            where: {
+              AND: [participantFilter, { status: ProposalStatus.active }],
+            },
+            select,
+            orderBy: { created_at: 'desc' },
+          }) as Promise<any[]>,
+          // +1 para saber si hay más sin contar toda la tabla
+          this.prisma.jobProposal.findMany({
+            where: {
+              AND: [
+                participantFilter,
+                { status: { in: historyProposalStatuses } },
+              ],
+            },
+            select,
+            orderBy: [{ updated_at: 'desc' }, { id: 'desc' }],
+            take: take + 1,
+          }) as Promise<any[]>,
+          this.prisma.job.findMany({
+            where: {
+              AND: [
+                jobParticipantFilter,
+                { status: { in: activeJobStatuses } },
+              ],
+            },
+            omit: { images: true },
+            include,
+            orderBy: { created_at: 'desc' },
+          }),
+          this.prisma.job.findMany({
+            where: {
+              AND: [
+                jobParticipantFilter,
+                { status: { notIn: activeJobStatuses } },
+              ],
+            },
+            omit: { images: true },
+            include,
+            orderBy: [{ updated_at: 'desc' }, { id: 'desc' }],
+            take: take + 1,
+          }),
+        ]);
+
+      const proposalsHasMore = historyProposals.length > take;
+      const jobsHasMore = historyJobs.length > take;
+      const proposals = [
+        ...activeProposals,
+        ...historyProposals.slice(0, take),
+      ];
+      const jobs = [...activeJobs, ...historyJobs.slice(0, take)];
 
       return {
         status: 'success',
-        message: `${proposalRows.length} propuestas, ${jobRows.length} trabajos`,
+        message: `${proposals.length} propuestas, ${jobs.length} trabajos`,
         data: {
-          proposals: proposalRows,
-          jobs: jobRows,
+          proposals,
+          jobs,
           counts: {
-            proposals: proposalRows.length,
-            jobs: jobRows.length,
+            proposals: proposals.length,
+            jobs: jobs.length,
+          },
+          history: {
+            limit: take,
+            proposals_has_more: proposalsHasMore,
+            jobs_has_more: jobsHasMore,
           },
         },
       };
@@ -862,10 +1277,89 @@ export class JobProposalService {
     }
   }
 
+  /** Páginas siguientes del historial (propuestas cerradas o trabajos terminados), más recientes primero. */
+  async getProfessionalHistory(
+    userId: number,
+    type: 'proposals' | 'jobs',
+    page = 1,
+    limit = 20,
+  ) {
+    try {
+      const take = Math.min(Math.max(limit || 20, 1), 50);
+      const skip = (Math.max(page || 1, 1) - 1) * take;
+      let rows: any[];
+
+      if (type === 'jobs') {
+        const activeJobStatuses = [
+          ...JobProposalService.ACTIVE_JOB_STATUSES,
+        ] as any[];
+        rows = await this.prisma.job.findMany({
+          where: {
+            AND: [
+              {
+                OR: [
+                  { assigned_professional_id: userId },
+                  { receiver_id: userId },
+                  { issuer_id: userId },
+                ],
+              },
+              { status: { notIn: activeJobStatuses } },
+            ],
+          },
+          omit: { images: true },
+          include: this.professionalJobInclude(),
+          orderBy: [{ updated_at: 'desc' }, { id: 'desc' }],
+          skip,
+          take: take + 1,
+        });
+      } else {
+        const { images: _images, ...select } = this.jobProposalListSelect();
+        rows = (await this.prisma.jobProposal.findMany({
+          where: {
+            AND: [
+              { OR: [{ receiver_id: userId }, { issuer_id: userId }] },
+              {
+                status: {
+                  in: PROFESSIONAL_PROPOSAL_STATUSES.filter(
+                    (st) => st !== ProposalStatus.active,
+                  ),
+                },
+              },
+            ],
+          },
+          select,
+          orderBy: [{ updated_at: 'desc' }, { id: 'desc' }],
+          skip,
+          take: take + 1,
+        })) as any[];
+      }
+
+      const hasMore = rows.length > take;
+      return {
+        status: 'success',
+        message: 'Historial obtenido',
+        data: {
+          items: rows.slice(0, take),
+          page: Math.max(page || 1, 1),
+          limit: take,
+          has_more: hasMore,
+        },
+      };
+    } catch (error) {
+      console.error('Error al obtener historial del profesional:', error);
+      return {
+        status: 'error',
+        message: 'Error al obtener el historial',
+        data: null,
+      };
+    }
+  }
+
   private jobProposalListSelect() {
     return {
       id: true,
       message_id: true,
+      job_id: true,
       user_id: true,
       issuer_id: true,
       receiver_id: true,
@@ -875,17 +1369,22 @@ export class JobProposalService {
       status: true,
       created_at: true,
       updated_at: true,
-      rating_status_reviwer: true,
-      rating_status_receiver: true,
-      review_status_reviewer: true,
-      review_status_receiver: true,
-      rating_reviewer: true,
-      rating_receiver: true,
       price_total: true,
       currency: true,
-      accepts_payment_methods: true,
+      location_address: true,
+      location_lat: true,
+      location_lng: true,
+      last_editor_id: true,
+      _count: {
+        select: {
+          workExtraItems: true,
+        },
+      },
       message: {
-        include: {
+        select: {
+          id: true,
+          is_read: true,
+          read_at: true,
           issuer: {
             select: {
               id: true,
@@ -926,7 +1425,7 @@ export class JobProposalService {
       const proposals = await this.prisma.jobProposal.findMany({
         where: {
           AND: [
-            { status: 'confirmed_payment' },
+            { status: 'accepted' },
             {
               OR: [{ receiver_id: userId }, { issuer_id: userId }],
             },
@@ -944,15 +1443,8 @@ export class JobProposalService {
           status: true,
           created_at: true,
           updated_at: true,
-          rating_status_reviwer: true,
-          rating_status_receiver: true,
-          review_status_reviewer: true,
-          review_status_receiver: true,
-          rating_reviewer: true,
-          rating_receiver: true,
           price_total: true,
           currency: true,
-          accepts_payment_methods: true,
           message: {
             include: {
               issuer: {
@@ -1164,7 +1656,12 @@ export class JobProposalService {
       // Obtener la propuesta actual para verificar las imágenes existentes
       const currentProposal = await this.prisma.jobProposal.findUnique({
         where: { id },
-        select: { images: true },
+        select: {
+          images: true,
+          issuer_id: true,
+          receiver_id: true,
+          title: true,
+        },
       });
 
       if (!currentProposal) {
@@ -1180,6 +1677,45 @@ export class JobProposalService {
         ...updateJobProposalDto,
         updated_at: new Date(),
       };
+
+      // Actualizar last_editor_id si viene en el DTO
+      if (updateJobProposalDto.last_editor_id) {
+        updateData.last_editor_id = updateJobProposalDto.last_editor_id;
+      }
+
+      // Procesar materiales extras si vienen en el DTO
+      if (
+        updateJobProposalDto['materials'] &&
+        Array.isArray(updateJobProposalDto['materials'])
+      ) {
+        const materials = updateJobProposalDto['materials'];
+
+        // Eliminar materiales existentes
+        await this.prisma.workExtraItem.deleteMany({
+          where: { proposal_id: id },
+        });
+
+        // Crear nuevos materiales
+        if (materials.length > 0) {
+          await this.prisma.workExtraItem.createMany({
+            data: materials.map((material: any, index: number) => ({
+              proposal_id: id,
+              source_type: 'proposal',
+              title: material.title,
+              unit_price: material.unit_price,
+              quantity: material.quantity,
+              purchased_by: material.purchased_by,
+              created_by_user_id:
+                updateJobProposalDto.last_editor_id ||
+                currentProposal.issuer_id,
+              sort_order: index,
+            })),
+          });
+        }
+
+        // Eliminar 'materials' del updateData para que no cause error en Prisma
+        delete updateData['materials'];
+      }
 
       // Procesar imágenes si están presentes en la actualización
       if (
@@ -1252,6 +1788,35 @@ export class JobProposalService {
         },
       });
 
+      // Enviar notificación si se actualizó last_editor_id
+      if (updateJobProposalDto.last_editor_id) {
+        const editorId = updateJobProposalDto.last_editor_id;
+        const recipientId =
+          editorId === currentProposal.issuer_id
+            ? currentProposal.receiver_id
+            : currentProposal.issuer_id;
+
+        try {
+          await this.jobs.enqueue(NOTIFICATION_DELIVERY_JOB, {
+            realtime: false,
+            notification: {
+              user_id: recipientId,
+              type: 'proposal_updated',
+              title: 'Propuesta modificada',
+              message: `La propuesta "${updateJobProposalDto.title || currentProposal.title}" ha sido modificada`,
+              is_read: false,
+              proposal_id: id,
+              metadata: {
+                proposal_id: id,
+                editor_id: editorId,
+              },
+            },
+          });
+        } catch (notifError) {
+          console.error('Error al enviar notificación de edición:', notifError);
+        }
+      }
+
       return {
         status: 'success',
         message: 'Propuesta actualizada exitosamente',
@@ -1283,18 +1848,23 @@ export class JobProposalService {
         };
       }
 
-      // Eliminar imágenes anteriores si existen
-      if (proposal.images && Array.isArray(proposal.images)) {
-        await this.supabaseStorage.deleteProposalImages(
-          proposal.images as string[],
-        );
-      }
-
-      // Subir nuevas imágenes
+      // Subir primero las nuevas (las URLs que ya existían se conservan tal cual)
       const imageUrls = await this.supabaseStorage.uploadProposalImages(
         images,
         id,
       );
+
+      // Borrar solo las anteriores que ya no se usan (antes se borraban también
+      // las que se conservaban y quedaban rotas)
+      if (proposal.images && Array.isArray(proposal.images)) {
+        const keep = new Set(imageUrls);
+        const removed = (proposal.images as string[]).filter(
+          (url) => typeof url === 'string' && !keep.has(url),
+        );
+        if (removed.length > 0) {
+          await this.supabaseStorage.deleteProposalImages(removed);
+        }
+      }
 
       // Actualizar la propuesta con las nuevas URLs
       const updatedProposal = await this.prisma.jobProposal.update({
@@ -1420,8 +1990,6 @@ export class JobProposalService {
       const updatedProposal = await this.prisma.jobProposal.update({
         where: { id: proposalId },
         data: {
-          review_status_reviewer: true,
-          review_status_receiver: true,
           updated_at: new Date(),
         },
         include: {
@@ -1472,6 +2040,259 @@ export class JobProposalService {
       return {
         status: 'error',
         message: 'Error al actualizar el review status',
+        data: null,
+      };
+    }
+  }
+
+  async checkProposalExists(jobId: number, professionalId: number) {
+    try {
+      const proposal = await this.prisma.jobProposal.findFirst({
+        where: {
+          job_id: jobId,
+          issuer_id: professionalId,
+          status: {
+            in: ['active', 'accepted'],
+          },
+        },
+        include: {
+          message: true,
+        },
+      });
+
+      return {
+        status: 'success',
+        data: {
+          exists: !!proposal,
+          proposal: proposal || null,
+        },
+      };
+    } catch (error) {
+      console.error('Error checking proposal:', error);
+      return {
+        status: 'error',
+        message: 'Error al verificar la propuesta',
+        data: { exists: false, proposal: null },
+      };
+    }
+  }
+
+  async acceptProposalAndCreateJob(proposalId: number) {
+    console.log(
+      '🔍 DEBUG acceptProposalAndCreateJob - proposalId:',
+      proposalId,
+    );
+    try {
+      // 1. Obtener la propuesta
+      const proposal = await this.prisma.jobProposal.findUnique({
+        where: { id: proposalId },
+        include: {
+          message: true,
+        },
+      });
+
+      console.log(
+        '🔍 DEBUG proposal found:',
+        proposal ? 'SÍ' : 'NO',
+        'status:',
+        proposal?.status,
+      );
+
+      if (!proposal) {
+        return {
+          status: 'error',
+          message: 'Propuesta no encontrada',
+          data: null,
+        };
+      }
+
+      if (proposal.status !== 'active') {
+        return {
+          status: 'error',
+          message: 'La propuesta ya no está activa',
+          data: null,
+        };
+      }
+
+      // 2. Determinar quién es el profesional (issuer o receiver)
+      // Obtener información de los usuarios para identificar al profesional
+      // Ambos usuarios en paralelo (no dependen entre sí)
+      const [issuerUser, receiverUser] = await Promise.all([
+        this.prisma.user.findUnique({
+          where: { id: proposal.issuer_id },
+          select: { type_user: true },
+        }),
+        this.prisma.user.findUnique({
+          where: { id: proposal.receiver_id },
+          select: { type_user: true },
+        }),
+      ]);
+
+      console.log('🔍 DEBUG issuerUser type:', issuerUser?.type_user);
+      console.log('🔍 DEBUG receiverUser type:', receiverUser?.type_user);
+
+      // El profesional es quien tiene type_user = 'worker'
+      let professionalId: number;
+      if (issuerUser?.type_user === 'worker') {
+        professionalId = proposal.issuer_id;
+      } else if (receiverUser?.type_user === 'worker') {
+        professionalId = proposal.receiver_id;
+      } else {
+        // Si ninguno es worker, usar issuer_id por defecto
+        professionalId = proposal.issuer_id;
+      }
+
+      console.log('🔍 DEBUG assigned_professional_id será:', professionalId);
+
+      // 3. Crear el trabajo heredando datos de la propuesta
+      const newJob = await this.prisma.job.create({
+        data: {
+          id_user: proposal.user_id, // Cliente que publicó el trabajo original
+          issuer_id: proposal.issuer_id,
+          receiver_id: proposal.receiver_id,
+          title: proposal.title,
+          description: proposal.description || '',
+          category: 'general', // Puedes ajustar esto según tu lógica
+          budget: {
+            min: proposal.price_total || 0,
+            max: proposal.price_total || 0,
+          },
+          price: proposal.price_total?.toString() || '0',
+          location: proposal.location_address || '',
+          location_lat: proposal.location_lat || 0,
+          location_lng: proposal.location_lng || 0,
+          location_address: proposal.location_address || '',
+          status: 'accepted', // Estado inicial del trabajo
+          urgency: 'normal',
+          professions: {},
+          images: proposal.images || {},
+          // Trabajo privado asignado al profesional
+          is_private: true,
+          assigned_professional_id: professionalId,
+        },
+      });
+
+      console.log(
+        '✅ Trabajo creado con assigned_professional_id:',
+        professionalId,
+      );
+
+      // 3. Actualizar el estado de la propuesta a 'accepted'
+      const updatedProposal = await this.prisma.jobProposal.update({
+        where: { id: proposalId },
+        data: {
+          status: 'accepted',
+          updated_at: new Date(),
+        },
+        include: {
+          message: {
+            include: {
+              issuer: {
+                select: {
+                  id: true,
+                  first_name: true,
+                  first_surname: true,
+                  email: true,
+                  profilePhoto: true,
+                  type_user: true,
+                },
+              },
+              receiver: {
+                select: {
+                  id: true,
+                  first_name: true,
+                  first_surname: true,
+                  email: true,
+                  profilePhoto: true,
+                  type_user: true,
+                },
+              },
+            },
+          },
+          user: {
+            select: {
+              id: true,
+              first_name: true,
+              first_surname: true,
+              email: true,
+              profilePhoto: true,
+              type_user: true,
+            },
+          },
+        },
+      });
+
+      console.log('✅ Propuesta aceptada y trabajo creado:', {
+        proposalId,
+        jobId: newJob.id,
+      });
+
+      return {
+        status: 'success',
+        message: 'Propuesta aceptada y trabajo creado exitosamente',
+        data: {
+          proposal: updatedProposal,
+          job: newJob,
+        },
+      };
+    } catch (error) {
+      console.error('Error accepting proposal and creating job:', error);
+      return {
+        status: 'error',
+        message: 'Error al aceptar la propuesta',
+        data: null,
+      };
+    }
+  }
+
+  async markProposalAsRead(proposalId: number, userId: number) {
+    try {
+      const proposal = await this.prisma.jobProposal.findUnique({
+        where: { id: proposalId },
+        select: { message_id: true, receiver_id: true, issuer_id: true },
+      });
+
+      if (!proposal) {
+        return {
+          status: 'error',
+          message: 'Propuesta no encontrada',
+          data: null,
+        };
+      }
+
+      // Solo marcar como leído si el usuario es el receptor del mensaje
+      // (quien recibe la propuesta)
+      const isReceiver = proposal.receiver_id === userId;
+
+      if (!isReceiver) {
+        // Si no es el receptor, no necesita marcar como leído
+        return {
+          status: 'success',
+          message: 'No es necesario marcar como leído',
+          data: null,
+        };
+      }
+
+      // Marcar el mensaje como leído
+      await this.prisma.message.update({
+        where: { id: proposal.message_id },
+        data: {
+          is_read: true,
+          read_at: new Date(),
+          message_status: 'read',
+        },
+      });
+
+      return {
+        status: 'success',
+        message: 'Propuesta marcada como leída',
+        data: null,
+      };
+    } catch (error) {
+      console.error('Error al marcar propuesta como leída:', error);
+      return {
+        status: 'error',
+        message: 'Error al marcar propuesta como leída',
         data: null,
       };
     }

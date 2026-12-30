@@ -169,6 +169,7 @@ async function seedDatabase() {
       'Psicólogo',
       'Entrenador Personal',
       'Manejista',
+      'Barbero',
     ];
 
     // Insertar profesiones

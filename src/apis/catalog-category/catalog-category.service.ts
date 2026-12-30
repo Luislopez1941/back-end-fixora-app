@@ -1,3 +1,4 @@
+import { TX_OPTIONS } from '../inventory/inventory.service';
 import {
   BadRequestException,
   ConflictException,
@@ -55,7 +56,7 @@ export class CatalogCategoryService {
           rows.push(row);
         }
         return rows;
-      });
+      }, TX_OPTIONS);
 
       return {
         status: 'success',
@@ -103,7 +104,9 @@ export class CatalogCategoryService {
 
     const existing = await this.prisma.catalogCategory.findFirst({ where });
     if (existing) {
-      throw new ConflictException('Ya existe una categoría con ese slug en este ámbito');
+      throw new ConflictException(
+        'Ya existe una categoría con ese slug en este ámbito',
+      );
     }
 
     try {
@@ -202,33 +205,35 @@ export class CatalogCategoryService {
 
     const allLevel0 = [...globalCategories, ...userCategories];
 
-    // Para cada categoría level 0, obtener sus hijos (level 1)
-    const categoriesWithChildren = await Promise.all(
-      allLevel0.map(async (category) => {
-        const [globalChildren, userChildren] = await Promise.all([
+    // Hijos (level 1) de todas las categorías level 0 en 2 consultas en total
+    // (antes: 2 consultas por cada categoría, N+1)
+    const parentIds = allLevel0.map((c) => c.id);
+    const [globalChildren, userChildren] = parentIds.length
+      ? await Promise.all([
           this.prisma.catalogCategory.findMany({
-            where: {
-              parent_id: category.id,
-              is_global: true,
-            },
+            where: { parent_id: { in: parentIds }, is_global: true },
             orderBy: [{ sort_order: 'asc' }, { name: 'asc' }],
           }),
           this.prisma.catalogCategory.findMany({
             where: {
-              parent_id: category.id,
+              parent_id: { in: parentIds },
               user_id: userId,
               is_active: true,
             },
             orderBy: [{ sort_order: 'asc' }, { name: 'asc' }],
           }),
-        ]);
+        ])
+      : [[], []];
 
-        return {
-          ...category,
-          children: [...globalChildren, ...userChildren],
-        };
-      }),
-    );
+    const childrenOf = (rows: typeof globalChildren, parentId: number) =>
+      rows.filter((child) => child.parent_id === parentId);
+    const categoriesWithChildren = allLevel0.map((category) => ({
+      ...category,
+      children: [
+        ...childrenOf(globalChildren, category.id),
+        ...childrenOf(userChildren, category.id),
+      ],
+    }));
 
     return categoriesWithChildren;
   }

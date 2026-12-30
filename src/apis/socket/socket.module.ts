@@ -6,11 +6,12 @@ import { SupabaseService } from './supabase.service';
 import { SocketController } from './socket.controller';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { NotificationModule } from '../notification/notification.module';
+import { NotificationDeliveryJob } from './notification-delivery.job';
 
 @Module({
   imports: [JwtModule, PrismaModule, NotificationModule],
   controllers: [SocketController],
-  providers: [SocketGateway, SocketService, SupabaseService],
+  providers: [SocketGateway, SocketService, SupabaseService, NotificationDeliveryJob],
   exports: [SocketService, SupabaseService, SocketGateway],
 })
 export class SocketModule {}

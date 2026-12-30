@@ -5,12 +5,19 @@ import {
 } from '@nestjs/common';
 import {
   CatalogItemType,
+  NotificationType,
   Prisma,
   ReservationStatus,
   SaleStatus,
+  WalletBucket,
+  WalletTransactionKind,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { GoogleMapsService } from '../google-maps/google-maps.service';
+import { NotificationService } from '../notification/notification.service';
+import { SocketGateway } from '../socket/socket.gateway';
+import { JobQueueService } from '../../common/jobs/job-queue.service';
+import { NOTIFICATION_DELIVERY_JOB } from '../socket/notification-delivery.job';
 import { CreateReservationDto } from './dto/create-reservation.dto';
 import { CreateSaleDto } from './dto/create-sale.dto';
 import { UpdateReservationDto } from './dto/update-reservation.dto';
@@ -22,12 +29,35 @@ import {
   isWorkflowAction,
   parseAttendanceSnapshot,
 } from './utils/reservation-attendance.util';
+import { WalletService } from '../wallet/wallet.service';
+import { PromotionsService } from '../promotions/promotions.service';
+import { LoyaltyEngineService } from '../loyalty-program/loyalty-engine.service';
+
+/** Descuento (centavos) guardado en la reserva por una promoción o un cupón: payment_snapshot.discount.amount_cents */
+function reservationDiscountCents(paymentSnapshot: unknown): number {
+  const discount = ((paymentSnapshot ?? {}) as Record<string, any>).discount;
+  const cents = Number(discount?.amount_cents);
+  return Number.isInteger(cents) && cents > 0 ? cents : 0;
+}
+
+/** Citas ya iniciadas que siguen abiertas: se quedan en Próximas aunque su hora haya pasado */
+const STARTED_STATUSES: ReservationStatus[] = [
+  ReservationStatus.in_progress,
+  ReservationStatus.finished_work,
+  ReservationStatus.completed_work,
+];
 
 @Injectable()
 export class ReservationService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly googleMapsService: GoogleMapsService,
+    private readonly notificationService: NotificationService,
+    private readonly socketGateway: SocketGateway,
+    private readonly walletService: WalletService,
+    private readonly promotionsService: PromotionsService,
+    private readonly loyaltyEngine: LoyaltyEngineService,
+    private readonly jobs: JobQueueService,
   ) {}
 
   private readonly reservationUserSelect = {
@@ -242,9 +272,7 @@ export class ReservationService {
           mode,
           label: 'En sitio',
           address:
-            workLocation.note ||
-            this.buildUserAddress(professional) ||
-            null,
+            workLocation.note || this.buildUserAddress(professional) || null,
           latitude: workLocation.latitude,
           longitude: workLocation.longitude,
           note: workLocation.note || null,
@@ -336,8 +364,12 @@ export class ReservationService {
       attendance_snapshot?: unknown;
       service_delivery_mode?: string | null;
       service_location_snapshot?: unknown;
-      issuer: Parameters<ReservationService['resolveServiceLocation']>[0]['issuer'];
-      receiver: Parameters<ReservationService['resolveServiceLocation']>[0]['receiver'];
+      issuer: Parameters<
+        ReservationService['resolveServiceLocation']
+      >[0]['issuer'];
+      receiver: Parameters<
+        ReservationService['resolveServiceLocation']
+      >[0]['receiver'];
       paymentMethodType?: { id: number; code: string; name: string } | null;
       workExtraItems?: Array<{
         id: number;
@@ -396,8 +428,12 @@ export class ReservationService {
       attendance_snapshot?: unknown;
       service_delivery_mode?: string | null;
       service_location_snapshot?: unknown;
-      issuer: Parameters<ReservationService['resolveServiceLocation']>[0]['issuer'];
-      receiver: Parameters<ReservationService['resolveServiceLocation']>[0]['receiver'];
+      issuer: Parameters<
+        ReservationService['resolveServiceLocation']
+      >[0]['issuer'];
+      receiver: Parameters<
+        ReservationService['resolveServiceLocation']
+      >[0]['receiver'];
       paymentMethodType?: { id: number; code: string; name: string } | null;
     },
   >(reservation: T) {
@@ -587,7 +623,9 @@ export class ReservationService {
           effectivePaymentCurrency ?? undefined;
       }
 
-      const deliveryMode = (createReservationDto.service_delivery_mode || '').trim();
+      const deliveryMode = (
+        createReservationDto.service_delivery_mode || ''
+      ).trim();
       let serviceLocationSnapshot: Prisma.InputJsonValue | undefined;
 
       if (deliveryMode === 'home') {
@@ -624,70 +662,163 @@ export class ReservationService {
         };
       }
 
-      // Crear la reservación
-      const reservation = await this.prisma.reservation.create({
-        data: {
-          issuer_id: createReservationDto.issuer_id,
-          receiver_id: createReservationDto.receiver_id,
-          personnel_id: createReservationDto.personnel_id,
-          catalog_item_id: createReservationDto.catalog_item_id,
-          selected_item_snapshot: catalogItemSnapshot,
-          payment_method_type_id: createReservationDto.payment_method_type_id,
-          payment_currency: createReservationDto.payment_currency ?? null,
-          payment_snapshot: paymentSnapshot,
-          date: reservationDate,
-          start_time: createReservationDto.start_time,
-          end_time: createReservationDto.end_time,
-          service_delivery_mode: createReservationDto.service_delivery_mode,
-          service_location_snapshot: serviceLocationSnapshot,
-          notes: createReservationDto.notes,
-          status: 'pending',
-        },
-        include: {
-          issuer: {
-            select: {
-              id: true,
-              first_name: true,
-              first_surname: true,
-              email: true,
-              phone: true,
+      // Crear la reservación. En la misma transacción se resuelve el descuento (cupón o la promoción vigente más
+      // favorable, sin acumular) y se cuenta su uso, para que un cupón con límite no se use de más.
+      const courtesy =
+        ((paymentSnapshot ?? {}) as Record<string, unknown>).courtesy === true;
+      // Reglas del profesional y "quién paga" se leen antes (si sus tablas aún no existen, valores por defecto)
+      const discountContext = await this.promotionsService.loadDiscountContext(
+        createReservationDto.receiver_id,
+        createReservationDto.coupon_code,
+      );
+      // Canje de puntos: saldo del cliente con este profesional (vence antes lo que corresponda)
+      if ((createReservationDto.redeem_points ?? 0) > 0) {
+        const points = await this.loyaltyEngine.getClientPoints(
+          createReservationDto.issuer_id,
+          createReservationDto.receiver_id,
+        );
+        discountContext.loyalty = {
+          balance: points.data.points,
+          point_value_cents: points.data.point_value_cents,
+          min_points_to_redeem: points.data.min_points_to_redeem,
+          max_redeem_percent: points.data.max_redeem_percent,
+        };
+      }
+      const reservation = await this.prisma.$transaction(async (tx) => {
+        const discount = await this.promotionsService.reserveDiscountInTx(
+          tx,
+          {
+            professionalId: createReservationDto.receiver_id,
+            catalogItemId: createReservationDto.catalog_item_id,
+            clientId: createReservationDto.issuer_id,
+            couponCode: createReservationDto.coupon_code?.trim() || null,
+            courtesy,
+            redeemPoints: createReservationDto.redeem_points ?? null,
+          },
+          discountContext,
+        );
+        if (discount) {
+          // Queda guardado para auditoría y para el precio de la venta al completar
+          paymentSnapshot = {
+            ...((paymentSnapshot ?? {}) as Record<string, unknown>),
+            discount,
+          } as Prisma.InputJsonValue;
+        }
+        const created = await tx.reservation.create({
+          data: {
+            issuer_id: createReservationDto.issuer_id,
+            receiver_id: createReservationDto.receiver_id,
+            personnel_id: createReservationDto.personnel_id,
+            catalog_item_id: createReservationDto.catalog_item_id,
+            selected_item_snapshot: catalogItemSnapshot,
+            payment_method_type_id: createReservationDto.payment_method_type_id,
+            payment_currency: createReservationDto.payment_currency ?? null,
+            payment_snapshot: paymentSnapshot,
+            date: reservationDate,
+            start_time: createReservationDto.start_time,
+            end_time: createReservationDto.end_time,
+            service_delivery_mode: createReservationDto.service_delivery_mode,
+            service_location_snapshot: serviceLocationSnapshot,
+            notes: createReservationDto.notes,
+            status: 'pending',
+          },
+          include: {
+            issuer: {
+              select: {
+                id: true,
+                first_name: true,
+                first_surname: true,
+                email: true,
+                phone: true,
+              },
+            },
+            receiver: {
+              select: {
+                id: true,
+                first_name: true,
+                first_surname: true,
+                email: true,
+                phone: true,
+              },
+            },
+            personnel: {
+              select: {
+                id: true,
+                full_name: true,
+                role: true,
+                phone: true,
+              },
+            },
+            catalogItem: {
+              select: {
+                id: true,
+                title: true,
+                item_type: true,
+                base_price: true,
+                currency: true,
+              },
+            },
+            paymentMethodType: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+              },
             },
           },
-          receiver: {
-            select: {
-              id: true,
-              first_name: true,
-              first_surname: true,
-              email: true,
-              phone: true,
-            },
-          },
-          personnel: {
-            select: {
-              id: true,
-              full_name: true,
-              role: true,
-              phone: true,
-            },
-          },
-          catalogItem: {
-            select: {
-              id: true,
-              title: true,
-              item_type: true,
-              base_price: true,
-              currency: true,
-            },
-          },
-          paymentMethodType: {
-            select: {
-              id: true,
-              code: true,
-              name: true,
-            },
-          },
-        },
+        });
+        await this.promotionsService.recordRedemptionInTx(
+          tx,
+          discount,
+          createReservationDto.issuer_id,
+          created.id,
+        );
+        // Puntos canjeados: salen del monedero del cliente en la misma transacción (sin quedar negativo)
+        if (discount?.points_used) {
+          await this.walletService.applyMoveInTx(tx, {
+            userId: createReservationDto.issuer_id,
+            amountCents: -discount.points_used,
+            bucket: WalletBucket.points,
+            scopeUserId: createReservationDto.receiver_id,
+            kind: WalletTransactionKind.spend,
+            reason: `Canje de ${discount.points_used} puntos en tu cita`,
+            idempotencyKey: `loyalty_redeem:${created.id}`,
+            referenceType: 'reservation',
+            referenceId: created.id,
+          });
+        }
+        return created;
       });
+
+      // Notificar al profesional (receiver) sobre la nueva reserva
+      try {
+        const issuerName =
+          [issuer.first_name, issuer.first_surname].filter(Boolean).join(' ') ||
+          'Un cliente';
+
+        await this.jobs.enqueue(NOTIFICATION_DELIVERY_JOB, {
+          realtime: true,
+          notification: {
+            user_id: createReservationDto.receiver_id,
+            from_user_id: createReservationDto.issuer_id,
+            type: NotificationType.reservation_created,
+            title: 'Nueva reserva',
+            message: `${issuerName} ha reservado una cita contigo.`,
+            metadata: {
+              reservation_id: reservation.id,
+              date: reservation.date,
+              start_time: reservation.start_time,
+              end_time: reservation.end_time,
+            },
+          },
+        });
+      } catch (notificationError) {
+        console.error(
+          '⚠️ Error al crear notificación de reserva:',
+          notificationError,
+        );
+        // No fallar la reserva si la notificación falla
+      }
 
       return {
         status: 'success',
@@ -711,8 +842,11 @@ export class ReservationService {
 
   async findByUserId(userId: number) {
     try {
-      await this.assertUserExists(userId);
-      const reservations = await this.fetchUserReservations(userId);
+      // Validar el usuario y traer sus citas a la vez (una sola espera)
+      const [, reservations] = await Promise.all([
+        this.assertUserExists(userId),
+        this.fetchUserReservations(userId),
+      ]);
       return this.buildReservationListResponse(
         reservations,
         'Reservaciones obtenidas exitosamente',
@@ -726,25 +860,75 @@ export class ReservationService {
     }
   }
 
+  /**
+   * Horas ocupadas de un profesional para la app de clientes: SOLO fecha, inicio, fin y estado de las citas activas
+   * (sin nombres, teléfonos ni direcciones de otros clientes). Por defecto desde hoy y 60 días adelante.
+   */
+  async findBusySlots(professionalId: number, from?: string, to?: string) {
+    const start =
+      from && !Number.isNaN(Date.parse(from))
+        ? new Date(from)
+        : new Date(new Date().setHours(0, 0, 0, 0));
+    const end =
+      to && !Number.isNaN(Date.parse(to))
+        ? new Date(to)
+        : new Date(start.getTime() + 60 * 86_400_000);
+    end.setHours(23, 59, 59, 999);
+    const rows = await this.prisma.reservation.findMany({
+      where: {
+        receiver_id: professionalId,
+        date: { gte: new Date(start.getTime() - 86_400_000), lte: end },
+        status: {
+          notIn: [ReservationStatus.cancelled, ReservationStatus.rejected],
+        },
+      },
+      select: { date: true, start_time: true, end_time: true, status: true },
+      orderBy: [{ date: 'asc' }, { start_time: 'asc' }],
+    });
+    return { status: 'success', data: rows };
+  }
+
   async findUpcomingByUserId(userId: number) {
     try {
-      await this.assertUserExists(userId);
-      const startToday = this.startOfToday();
-      const reservations = await this.fetchUserReservations(userId, {
-        status: {
-          in: [
-            ReservationStatus.pending,
-            ReservationStatus.confirmed,
-            ReservationStatus.in_progress,
-            ReservationStatus.finished_work,
-            ReservationStatus.completed_work,
-          ],
-        },
-        date: { gte: startToday },
-      }, { date: 'asc' });
+      const now = new Date();
+      // Validar el usuario y traer sus citas a la vez (una sola espera)
+      // La base ya descarta las citas pasadas (con un día de margen por la zona horaria); el filtro fino por hora
+      // se hace abajo. Las iniciadas se traen siempre aunque su fecha ya haya pasado.
+      const dateFloor = new Date(this.startOfToday().getTime() - 86_400_000);
+      const [, reservations] = await Promise.all([
+        this.assertUserExists(userId),
+        this.fetchUserReservations(
+          userId,
+          {
+            OR: [
+              { status: { in: STARTED_STATUSES } },
+              {
+                status: {
+                  in: [ReservationStatus.pending, ReservationStatus.confirmed],
+                },
+                date: { gte: dateFloor },
+              },
+            ],
+          },
+          [{ date: 'asc' }, { start_time: 'asc' }],
+        ),
+      ]);
+
+      // Próximas: las que no han pasado (fecha futura o hoy con hora futura) y las que ya se iniciaron y siguen
+      // abiertas (en curso o terminando), aunque su hora ya haya pasado: al dar "Iniciar" no deben irse al Historial
+      const upcomingReservations = reservations.filter((res) => {
+        if (STARTED_STATUSES.includes(res.status as ReservationStatus))
+          return true;
+        const appointmentDate = new Date(res.date);
+        const [hours, minutes] = (res.start_time || '00:00')
+          .split(':')
+          .map(Number);
+        appointmentDate.setHours(hours, minutes, 0, 0);
+        return appointmentDate >= now;
+      });
 
       return this.buildReservationListResponse(
-        reservations,
+        upcomingReservations,
         'Citas próximas obtenidas exitosamente',
         'upcoming',
       );
@@ -757,39 +941,86 @@ export class ReservationService {
     }
   }
 
-  async findHistoryByUserId(userId: number) {
+  async findHistoryByUserId(
+    userId: number,
+    options: { limit?: number; page?: number } = {},
+  ) {
     try {
-      await this.assertUserExists(userId);
-      const startToday = this.startOfToday();
-      const reservations = await this.fetchUserReservations(
-        userId,
-        {
-          OR: [
-            {
-              status: {
-                in: [
-                  ReservationStatus.completed,
-                  ReservationStatus.cancelled,
-                  ReservationStatus.rejected,
-                ],
+      const now = new Date();
+      // Historial paginado: más recientes primero. Sin límite, un usuario con años de citas cargaba todo.
+      const limit = Math.min(Math.max(Number(options.limit) || 100, 1), 500);
+      const page = Math.max(Number(options.page) || 1, 1);
+      // Citas activas cuya fecha ya pasó (con un día de margen; la hora exacta se revisa abajo)
+      const dateCeil = new Date(this.startOfToday().getTime() + 86_400_000);
+      // Validar el usuario y traer sus citas a la vez (una sola espera)
+      const [, reservations] = await Promise.all([
+        this.assertUserExists(userId),
+        this.fetchUserReservations(
+          userId,
+          {
+            OR: [
+              {
+                status: {
+                  in: [
+                    ReservationStatus.completed,
+                    ReservationStatus.cancelled,
+                    ReservationStatus.rejected,
+                    ReservationStatus.no_show,
+                    ReservationStatus.service_failed,
+                  ],
+                },
               },
-            },
-            {
-              status: {
-                in: [ReservationStatus.pending, ReservationStatus.confirmed],
+              {
+                status: {
+                  in: [ReservationStatus.pending, ReservationStatus.confirmed],
+                },
+                date: { lt: dateCeil },
               },
-              date: { lt: startToday },
-            },
-          ],
-        },
-        { date: 'desc' },
-      );
+            ],
+          },
+          [{ date: 'desc' }, { id: 'desc' }],
+          { take: limit, skip: (page - 1) * limit },
+        ),
+      ]);
 
-      return this.buildReservationListResponse(
-        reservations,
-        'Historial de citas obtenido exitosamente',
-        'history',
-      );
+      // Filtrar citas que ya pasaron (estados finales O citas activas que ya pasaron su hora)
+      const historyReservations = reservations.filter((res) => {
+        const status = res.status as ReservationStatus;
+
+        // Si ya está en estado final, incluir siempre
+        if (
+          status === ReservationStatus.completed ||
+          status === ReservationStatus.cancelled ||
+          status === ReservationStatus.rejected ||
+          status === ReservationStatus.no_show ||
+          status === ReservationStatus.service_failed
+        ) {
+          return true;
+        }
+
+        // Una cita iniciada sigue en Próximas hasta completarse
+        if (STARTED_STATUSES.includes(status)) return false;
+
+        // Si está en estado activo, solo incluir si ya pasó la hora
+        const appointmentDate = new Date(res.date);
+        const [hours, minutes] = (res.start_time || '00:00')
+          .split(':')
+          .map(Number);
+        appointmentDate.setHours(hours, minutes, 0, 0);
+        return appointmentDate < now;
+      });
+
+      // hasMore: la página vino llena, así que puede haber citas más antiguas (la app pide la siguiente página)
+      return {
+        ...this.buildReservationListResponse(
+          historyReservations,
+          'Historial de citas obtenido exitosamente',
+          'history',
+        ),
+        page,
+        limit,
+        hasMore: reservations.length === limit,
+      };
     } catch (error) {
       if (error instanceof NotFoundException) {
         throw error;
@@ -819,9 +1050,13 @@ export class ReservationService {
   private async fetchUserReservations(
     userId: number,
     extraWhere: Prisma.ReservationWhereInput = {},
-    orderBy: Prisma.ReservationOrderByWithRelationInput = { date: 'desc' },
+    orderBy:
+      | Prisma.ReservationOrderByWithRelationInput
+      | Prisma.ReservationOrderByWithRelationInput[] = { date: 'desc' },
+    paging: { take?: number; skip?: number } = {},
   ) {
     return this.prisma.reservation.findMany({
+      ...paging,
       where: {
         AND: [
           {
@@ -864,7 +1099,9 @@ export class ReservationService {
   };
 
   private buildReservationListResponse(
-    reservations: Awaited<ReturnType<ReservationService['fetchUserReservations']>>,
+    reservations: Awaited<
+      ReturnType<ReservationService['fetchUserReservations']>
+    >,
     message: string,
     scope?: 'upcoming' | 'history',
   ) {
@@ -1096,7 +1333,9 @@ export class ReservationService {
       where: { id: reservationId },
       include: {
         issuer: { select: { id: true, first_name: true, first_surname: true } },
-        receiver: { select: { id: true, first_name: true, first_surname: true } },
+        receiver: {
+          select: { id: true, first_name: true, first_surname: true },
+        },
         catalogItem: {
           select: { id: true, title: true, base_price: true, currency: true },
         },
@@ -1107,20 +1346,31 @@ export class ReservationService {
     });
 
     if (!reservation) {
-      throw new NotFoundException(`Reservación con ID ${reservationId} no encontrada`);
+      throw new NotFoundException(
+        `Reservación con ID ${reservationId} no encontrada`,
+      );
     }
 
     const isClient = reporterUserId === reservation.issuer_id;
     const isProvider = reporterUserId === reservation.receiver_id;
 
     if (dto.actor === 'client' && !isClient) {
-      throw new BadRequestException('Solo el cliente puede reportar como client');
+      throw new BadRequestException(
+        'Solo el cliente puede reportar como client',
+      );
     }
     if (dto.actor === 'provider' && !isProvider) {
-      throw new BadRequestException('Solo el profesional puede reportar como provider');
+      throw new BadRequestException(
+        'Solo el profesional puede reportar como provider',
+      );
     }
 
-    const clientActions = ['arrived', 'delayed', 'not_attending', 'mark_payment_sent'] as const;
+    const clientActions = [
+      'arrived',
+      'delayed',
+      'not_attending',
+      'mark_payment_sent',
+    ] as const;
     const providerActions = [
       'checked_in',
       'delayed',
@@ -1184,7 +1434,9 @@ export class ReservationService {
     snapshot[dto.actor] = {
       action: dto.action,
       at: new Date().toISOString(),
-      ...(dto.delay_minutes != null ? { delay_minutes: dto.delay_minutes } : {}),
+      ...(dto.delay_minutes != null
+        ? { delay_minutes: dto.delay_minutes }
+        : {}),
       ...(dto.note?.trim() ? { note: dto.note.trim() } : {}),
     };
 
@@ -1265,6 +1517,26 @@ export class ReservationService {
 
       return { updated: updatedReservation, saleInfo };
     });
+
+    // Cita iniciada → su trabajo en Trabajos (en progreso); cita pagada → su trabajo queda pagado
+    if (
+      dto.action === 'checked_in' &&
+      nextStatus === ReservationStatus.in_progress &&
+      dto.actor === 'provider'
+    ) {
+      await this.ensureJobForReservation(reservationId);
+    }
+    if (shouldCreateSale) {
+      await this.markReservationJobPaid(reservationId);
+      if (saleInfo) {
+        await this.loyaltyEngine.onReservationCompleted({
+          reservationId,
+          professionalId: reservation.receiver_id,
+          clientId: reservation.issuer_id,
+          paidCents: Math.round(Number(saleInfo.total) * 100),
+        });
+      }
+    }
 
     return {
       status: 'success',
@@ -1712,7 +1984,8 @@ export class ReservationService {
     });
 
     const serviceUnit = pricing.basePrice ?? new Prisma.Decimal(0);
-    const hasService = pricing.catalogItemId != null || pricing.basePrice != null;
+    const hasService =
+      pricing.catalogItemId != null || pricing.basePrice != null;
     if (!hasService && extras.length === 0) {
       throw new BadRequestException(
         'La cita no tiene servicio ni materiales cobrables al cliente',
@@ -1767,7 +2040,16 @@ export class ReservationService {
 
     const subtotal = serviceSubtotal.add(extrasSubtotal);
     const tax = new Prisma.Decimal(options.taxTotal ?? 0);
-    const discount = new Prisma.Decimal(options.discountTotal ?? 0);
+    // Sin descuento explícito, se usa el de la reserva (promoción o cupón); solo sobre el servicio, nunca negativo
+    const discount = new Prisma.Decimal(
+      options.discountTotal ??
+        (hasService
+          ? Math.min(
+              Number(serviceSubtotal),
+              reservationDiscountCents(reservation.payment_snapshot) / 100,
+            )
+          : 0),
+    );
     const total = subtotal.add(tax).sub(discount);
     if (total.lessThan(0)) {
       throw new BadRequestException(
@@ -1856,7 +2138,10 @@ export class ReservationService {
       });
     }
 
-    if (options.updateReservationStatus !== false && options.appointmentStatus) {
+    if (
+      options.updateReservationStatus !== false &&
+      options.appointmentStatus
+    ) {
       await tx.reservation.update({
         where: { id: reservation.id },
         data: {
@@ -2006,6 +2291,662 @@ export class ReservationService {
       data: {
         sale: full,
         appointment_status: appointmentStatus,
+      },
+    };
+  }
+
+  /**
+   * Worker marca el trabajo como completado
+   * Calcula total (servicio + materiales) y notifica al cliente
+   */
+  /** Trabajo ligado a una cita (se guarda en jobs.requirements.reservation_id; no hace falta columna nueva). */
+  private findJobForReservation(reservationId: number) {
+    return this.prisma.job.findFirst({
+      where: {
+        requirements: { path: ['reservation_id'], equals: reservationId },
+      },
+    });
+  }
+
+  /**
+   * Al iniciar una cita se crea su trabajo en Trabajos, ya "en progreso" (si ya existe, no se duplica). Precio: el
+   * del servicio; vacío si es cortesía, precio variable o sin servicio (la app muestra "Precio a convenir"/cortesía).
+   */
+  async ensureJobForReservation(reservationId: number) {
+    try {
+      const existing = await this.findJobForReservation(reservationId);
+      if (existing) {
+        if (
+          existing.status === 'accepted' ||
+          existing.status === 'open' ||
+          existing.status === 'active'
+        ) {
+          await this.prisma.job.update({
+            where: { id: existing.id },
+            data: { status: 'in_progress', updated_at: new Date() },
+          });
+        }
+        return existing.id;
+      }
+
+      const reservation = await this.prisma.reservation.findUnique({
+        where: { id: reservationId },
+        include: {
+          catalogItem: {
+            select: {
+              id: true,
+              title: true,
+              base_price: true,
+              has_variable_price: true,
+            },
+          },
+          issuer: {
+            select: {
+              id: true,
+              location_address: true,
+              location_city: true,
+              location_state: true,
+            },
+          },
+          receiver: {
+            select: {
+              id: true,
+              location_address: true,
+              location_city: true,
+              location_state: true,
+            },
+          },
+        },
+      });
+      if (!reservation) return null;
+
+      const courtesy =
+        ((reservation.payment_snapshot ?? {}) as Record<string, unknown>)
+          .courtesy === true;
+      const basePrice =
+        Math.round(
+          (Number(reservation.catalogItem?.base_price ?? 0) -
+            reservationDiscountCents(reservation.payment_snapshot) / 100) *
+            100,
+        ) / 100;
+      const hasPrice =
+        !courtesy &&
+        !reservation.catalogItem?.has_variable_price &&
+        basePrice > 0;
+      const title = reservation.catalogItem?.title || 'Cita';
+      const snapshot = this.parseServiceLocationSnapshot(
+        reservation.service_location_snapshot,
+      );
+      const isHome = reservation.service_delivery_mode === 'home';
+      const place = isHome ? reservation.issuer : reservation.receiver;
+      const address =
+        (isHome && snapshot?.address) || place?.location_address || '';
+      const date = reservation.date.toISOString().split('T')[0];
+
+      const job = await this.prisma.job.create({
+        data: {
+          id_user: reservation.issuer_id,
+          issuer_id: reservation.issuer_id,
+          receiver_id: reservation.receiver_id,
+          assigned_professional_id: reservation.receiver_id,
+          is_private: true,
+          title,
+          description:
+            reservation.notes?.trim() ||
+            `Cita del ${date} de ${reservation.start_time} a ${reservation.end_time}`,
+          category: title,
+          professions: [title],
+          budget: hasPrice ? { min: basePrice, max: basePrice } : {},
+          price: hasPrice ? String(basePrice) : '',
+          price_range: false,
+          location: String(address).slice(0, 255),
+          location_address: address || null,
+          location_city: place?.location_city ?? null,
+          location_state: place?.location_state ?? null,
+          status: 'in_progress',
+          workType: 'Cita',
+          requirements: {
+            source: 'reservation',
+            reservation_id: reservationId,
+            courtesy,
+          },
+        },
+      });
+      return job.id;
+    } catch (error) {
+      // Iniciar la cita no debe fallar por el trabajo
+      console.error('⚠️ No se pudo crear el trabajo de la cita:', error);
+      return null;
+    }
+  }
+
+  /** Cita completada o pagada → su trabajo pasa a pagado (sale de Trabajos > Activos al Historial). */
+  async markReservationJobPaid(reservationId: number) {
+    try {
+      const job = await this.findJobForReservation(reservationId);
+      if (
+        job &&
+        ![
+          'confirmed_payment',
+          'payment_completed',
+          'cancelled',
+          'canceled',
+        ].includes(String(job.status))
+      ) {
+        await this.prisma.job.update({
+          where: { id: job.id },
+          data: { status: 'confirmed_payment', updated_at: new Date() },
+        });
+      }
+    } catch (error) {
+      console.error('⚠️ No se pudo actualizar el trabajo de la cita:', error);
+    }
+  }
+
+  async completeWork(reservationId: number, workerId: number) {
+    const reservation = await this.prisma.reservation.findUnique({
+      where: { id: reservationId },
+      include: {
+        catalogItem: true,
+        workExtraItems: true,
+        issuer: {
+          select: {
+            id: true,
+            first_name: true,
+            email: true,
+          },
+        },
+        receiver: {
+          select: {
+            id: true,
+            first_name: true,
+          },
+        },
+      },
+    });
+
+    if (!reservation) {
+      throw new NotFoundException(
+        `Reservación con ID ${reservationId} no encontrada`,
+      );
+    }
+
+    if (reservation.receiver_id !== workerId) {
+      throw new BadRequestException(
+        'Solo el worker asignado puede completar este trabajo',
+      );
+    }
+
+    if (
+      reservation.status === 'completed' ||
+      reservation.status === 'finished_work'
+    ) {
+      throw new BadRequestException('Este trabajo ya fue completado');
+    }
+
+    // Cortesía (marcada por el worker en payment_snapshot.courtesy): se completa sin cargo; la venta queda en $0 y no
+    // suma en Ingresos
+    const isCourtesy =
+      ((reservation.payment_snapshot ?? {}) as Record<string, unknown>)
+        .courtesy === true;
+
+    // Calcular total: precio del servicio (menos su promoción o cupón, si tiene) + materiales comprados por el cliente
+    const listPrice =
+      !isCourtesy && reservation.catalogItem?.base_price
+        ? Number(reservation.catalogItem.base_price)
+        : 0;
+    const discountAmount = Math.min(
+      listPrice,
+      reservationDiscountCents(reservation.payment_snapshot) / 100,
+    );
+    const servicePrice = Math.round((listPrice - discountAmount) * 100) / 100;
+
+    const materialsTotal = isCourtesy
+      ? 0
+      : reservation.workExtraItems
+          .filter((item) => item.purchased_by === 'client')
+          .reduce(
+            (sum, item) =>
+              sum + Number(item.unit_price) * Number(item.quantity),
+            0,
+          );
+
+    const totalAmount = servicePrice + materialsTotal;
+
+    // Generar folio único para la venta
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const day = String(now.getDate()).padStart(2, '0');
+    const hours = String(now.getHours()).padStart(2, '0');
+    const minutes = String(now.getMinutes()).padStart(2, '0');
+    const seconds = String(now.getSeconds()).padStart(2, '0');
+    const publicCode = `VTA-${year}${month}${day}-${hours}${minutes}${seconds}-${reservationId}`;
+
+    // Crear la venta en la tabla sales con sus líneas
+    const sale = await this.prisma.sale.create({
+      data: {
+        public_code: publicCode,
+        customer_user_id: reservation.issuer_id,
+        seller_user_id: workerId,
+        reservation_id: reservationId,
+        status: 'paid',
+        // Cortesía: la venta queda en $0 y marcada, para que Ingresos la muestre sin monto
+        ...(isCourtesy ? { metadata: { courtesy: true } } : {}),
+        currency: reservation.payment_currency || 'MXN',
+        subtotal: totalAmount + discountAmount,
+        discount_total: discountAmount,
+        total: totalAmount,
+        paid_at: now,
+        created_at: now,
+        updated_at: now,
+        lines: {
+          create: [
+            // Línea del servicio
+            {
+              catalog_item_id: reservation.catalogItem?.id,
+              item_type: 'service',
+              title: isCourtesy
+                ? `${reservation.catalogItem?.title || 'Servicio'} (cortesía)`
+                : reservation.catalogItem?.title || 'Servicio',
+              quantity: 1,
+              // Precio de lista; el total de la línea ya lleva el descuento (promoción o cupón)
+              unit_price: listPrice,
+              line_subtotal: listPrice,
+              line_total: servicePrice,
+            },
+            // Líneas de materiales comprados por el cliente
+            ...reservation.workExtraItems
+              .filter((item) => item.purchased_by === 'client')
+              .map((item) => {
+                // Cortesía: los materiales también van sin cargo
+                const unitPrice = isCourtesy ? 0 : Number(item.unit_price);
+                const lineTotal = unitPrice * Number(item.quantity);
+                return {
+                  item_type: 'article' as const,
+                  title: item.title || item.description || 'Material',
+                  quantity: Number(item.quantity),
+                  unit_price: unitPrice,
+                  line_subtotal: lineTotal,
+                  line_total: lineTotal,
+                };
+              }),
+          ],
+        },
+      },
+    });
+
+    // La venta de la cita es la única que cuenta en Ingresos: su trabajo ligado solo queda pagado (sin otra venta)
+    await this.markReservationJobPaid(reservationId);
+
+    // Actualizar estado a completed
+    await this.prisma.reservation.update({
+      where: { id: reservationId },
+      data: {
+        status: 'completed',
+        updated_at: new Date(),
+      },
+    });
+
+    // Crear registro de trabajo completado
+    await this.prisma.completedWork.create({
+      data: {
+        reservation_id: reservationId,
+        worker_id: workerId,
+        client_id: reservation.issuer_id,
+        service_id: reservation.catalogItem?.id,
+        service_name: reservation.catalogItem?.title || 'Servicio',
+        service_price: servicePrice,
+        materials_cost: materialsTotal,
+        total_amount: totalAmount,
+        currency: reservation.payment_currency || 'MXN',
+        completed_at: now,
+      },
+    });
+
+    // Notificar al cliente
+    await this.jobs.enqueue(NOTIFICATION_DELIVERY_JOB, {
+      realtime: false,
+      notification: {
+        user_id: reservation.issuer_id,
+        from_user_id: workerId,
+        type: 'service_completed' as NotificationType,
+        title: 'Servicio completado',
+        message: `${reservation.receiver.first_name} ha completado tu servicio. Por favor califícalo.`,
+        metadata: {
+          reservation_id: reservationId,
+          sale_id: sale.id,
+          folio: sale.public_code,
+          total_amount: totalAmount,
+        },
+      },
+    });
+
+    // Enviar notificación en tiempo real vía socket
+    if (this.socketGateway.server) {
+      this.socketGateway.server
+        .to(`user_${reservation.issuer_id}`)
+        .emit('notification', {
+          type: 'service_completed',
+          reservation_id: reservationId,
+          sale_id: sale.id,
+          folio: sale.public_code,
+          worker_name: reservation.receiver.first_name,
+          total_amount: totalAmount,
+        });
+    }
+
+    // Cita completada: bonos del monedero (primer trabajo, cada 10 trabajos) y fidelidad del cliente
+    const walletEarned = await this.walletService.evaluateRules(workerId);
+    await this.loyaltyEngine.onReservationCompleted({
+      reservationId,
+      professionalId: workerId,
+      clientId: reservation.issuer_id,
+      paidCents: Math.round(totalAmount * 100),
+    });
+
+    return {
+      status: 'success',
+      wallet_earned: walletEarned,
+      message: 'Trabajo completado y venta generada exitosamente.',
+      data: {
+        reservation_id: reservationId,
+        sale_id: sale.id,
+        folio: sale.public_code,
+        service_price: servicePrice,
+        materials_cost: materialsTotal,
+        total_amount: totalAmount,
+        status: 'completed',
+      },
+    };
+  }
+
+  /**
+   * Cliente valora el servicio completado
+   * Crea valoración, procesa pago, registra trabajo e ingreso
+   */
+  async reviewService(
+    reservationId: number,
+    clientId: number,
+    rating: number,
+    comment?: string,
+  ) {
+    if (rating < 1 || rating > 5) {
+      throw new BadRequestException('La calificación debe estar entre 1 y 5');
+    }
+
+    const reservation = await this.prisma.reservation.findUnique({
+      where: { id: reservationId },
+      include: {
+        catalogItem: true,
+        workExtraItems: true,
+        receiver: {
+          select: {
+            id: true,
+            first_name: true,
+            rating: true,
+            reviewsCount: true,
+          },
+        },
+      },
+    });
+
+    if (!reservation) {
+      throw new NotFoundException(
+        `Reservación con ID ${reservationId} no encontrada`,
+      );
+    }
+
+    if (reservation.issuer_id !== clientId) {
+      throw new BadRequestException(
+        'Solo el cliente puede valorar este servicio',
+      );
+    }
+
+    if (reservation.status !== 'finished_work') {
+      throw new BadRequestException(
+        'El trabajo debe estar completado antes de valorarlo',
+      );
+    }
+
+    // Verificar si ya fue valorado
+    const existingReview = await this.prisma.serviceReview.findUnique({
+      where: { reservation_id: reservationId },
+    });
+
+    if (existingReview) {
+      throw new BadRequestException('Este servicio ya fue valorado');
+    }
+
+    // Calcular totales (una cortesía queda en $0: no genera ingreso)
+    const isCourtesy =
+      ((reservation.payment_snapshot ?? {}) as Record<string, unknown>)
+        .courtesy === true;
+    const servicePrice =
+      !isCourtesy && reservation.catalogItem?.base_price
+        ? Number(reservation.catalogItem.base_price)
+        : 0;
+
+    const materialsTotal = isCourtesy
+      ? 0
+      : reservation.workExtraItems
+          .filter((item) => item.purchased_by === 'client')
+          .reduce(
+            (sum, item) =>
+              sum + Number(item.unit_price) * Number(item.quantity),
+            0,
+          );
+
+    const totalAmount = servicePrice + materialsTotal;
+    const currency = reservation.catalogItem?.currency || 'MXN';
+
+    // Transacción: crear valoración, trabajo completado y actualizar cita
+    const result = await this.prisma.$transaction(async (tx) => {
+      // 1. Crear valoración
+      const review = await tx.serviceReview.create({
+        data: {
+          reservation_id: reservationId,
+          worker_id: reservation.receiver_id,
+          client_id: clientId,
+          rating,
+          comment: comment || null,
+        },
+      });
+
+      // 2. Crear trabajo completado (solo si hay monto)
+      let completedWork: any = null;
+      if (totalAmount > 0) {
+        completedWork = await tx.completedWork.create({
+          data: {
+            reservation_id: reservationId,
+            worker_id: reservation.receiver_id,
+            client_id: clientId,
+            service_id: reservation.catalog_item_id,
+            service_name: reservation.catalogItem?.title || 'Servicio',
+            service_price: servicePrice,
+            materials_cost: materialsTotal,
+            total_amount: totalAmount,
+            currency,
+            completed_at: new Date(),
+            rating,
+          },
+        });
+      }
+
+      // 3. Actualizar cita a completada
+      await tx.reservation.update({
+        where: { id: reservationId },
+        data: {
+          status: 'completed',
+          updated_at: new Date(),
+        },
+      });
+
+      // 4. Actualizar rating promedio del worker
+      const newReviewsCount = reservation.receiver.reviewsCount + 1;
+      const currentTotalRating =
+        reservation.receiver.rating * reservation.receiver.reviewsCount;
+      const newAverageRating = (currentTotalRating + rating) / newReviewsCount;
+
+      await tx.user.update({
+        where: { id: reservation.receiver_id },
+        data: {
+          rating: newAverageRating,
+          reviewsCount: newReviewsCount,
+          completed_works: { increment: 1 },
+        },
+      });
+
+      return { review, completedWork };
+    });
+
+    // Notificar al worker
+    await this.jobs.enqueue(NOTIFICATION_DELIVERY_JOB, {
+      realtime: false,
+      notification: {
+        user_id: reservation.receiver_id,
+        from_user_id: clientId,
+        type: 'service_reviewed' as NotificationType,
+        title: 'Servicio calificado',
+        message: `Has recibido ${rating} estrellas${comment ? ': ' + comment : ''}`,
+        metadata: {
+          reservation_id: reservationId,
+          rating,
+          total_amount: totalAmount,
+        },
+      },
+    });
+
+    if (this.socketGateway.server) {
+      this.socketGateway.server
+        .to(`user_${reservation.receiver_id}`)
+        .emit('notification', {
+          type: 'service_reviewed',
+          reservation_id: reservationId,
+          rating,
+          total_amount: totalAmount,
+        });
+    }
+
+    return {
+      status: 'success',
+      message: 'Servicio valorado exitosamente',
+      data: {
+        review: result.review,
+        completed_work: result.completedWork,
+        total_amount: totalAmount,
+        new_worker_rating: await this.prisma.user.findUnique({
+          where: { id: reservation.receiver_id },
+          select: { rating: true, reviewsCount: true },
+        }),
+      },
+    };
+  }
+
+  /**
+   * Worker reporta problema con la cita (cliente no llegó o servicio no se pudo realizar)
+   */
+  async reportProblem(
+    reservationId: number,
+    workerId: number,
+    problemType: 'no_show' | 'service_failed',
+    notes?: string,
+  ) {
+    const reservation = await this.prisma.reservation.findUnique({
+      where: { id: reservationId },
+      include: {
+        issuer: {
+          select: {
+            id: true,
+            first_name: true,
+            email: true,
+          },
+        },
+        receiver: {
+          select: {
+            id: true,
+            first_name: true,
+          },
+        },
+      },
+    });
+
+    if (!reservation) {
+      throw new NotFoundException(
+        `Reservación con ID ${reservationId} no encontrada`,
+      );
+    }
+
+    if (reservation.receiver_id !== workerId) {
+      throw new BadRequestException(
+        'Solo el worker asignado puede reportar problemas',
+      );
+    }
+
+    if (
+      reservation.status === 'completed' ||
+      reservation.status === 'no_show' ||
+      reservation.status === 'service_failed'
+    ) {
+      throw new BadRequestException('Esta cita ya fue procesada');
+    }
+
+    const statusMap = {
+      no_show: 'no_show' as const,
+      service_failed: 'service_failed' as const,
+    };
+
+    const messageMap = {
+      no_show: 'Cliente no se presentó',
+      service_failed: 'Servicio no se pudo realizar',
+    };
+
+    // Actualizar estado de la reservación
+    await this.prisma.reservation.update({
+      where: { id: reservationId },
+      data: {
+        status: statusMap[problemType],
+        notes: notes
+          ? `${reservation.notes || ''}\n[Problema reportado]: ${notes}`.trim()
+          : reservation.notes,
+        updated_at: new Date(),
+      },
+    });
+
+    // Notificar al cliente
+    await this.jobs.enqueue(NOTIFICATION_DELIVERY_JOB, {
+      realtime: false,
+      notification: {
+        user_id: reservation.issuer_id,
+        from_user_id: workerId,
+        type: 'reservation_problem' as NotificationType,
+        title: 'Problema con tu cita',
+        message: `${messageMap[problemType]}. ${notes || ''}`,
+        metadata: {
+          reservation_id: reservationId,
+          problem_type: problemType,
+        },
+      },
+    });
+
+    if (this.socketGateway.server) {
+      this.socketGateway.server
+        .to(`user_${reservation.issuer_id}`)
+        .emit('notification', {
+          type: 'reservation_problem',
+          reservation_id: reservationId,
+          problem_type: problemType,
+          message: messageMap[problemType],
+        });
+    }
+
+    return {
+      status: 'success',
+      message: 'Problema reportado exitosamente',
+      data: {
+        reservation_id: reservationId,
+        new_status: statusMap[problemType],
+        problem_type: problemType,
       },
     };
   }
