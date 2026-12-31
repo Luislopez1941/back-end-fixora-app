@@ -510,13 +510,14 @@ export class PersonnelService {
       },
       include: {
         personnel: {
+          // Ruta pública (la app de clientes elige con quién agendar): sin teléfono, sueldo, notas ni correo
+          omit: { phone: true, salary: true, salary_enabled: true, notes: true },
           include: {
             user: {
               select: {
                 id: true,
                 first_name: true,
                 first_surname: true,
-                email: true,
               },
             },
             company: {

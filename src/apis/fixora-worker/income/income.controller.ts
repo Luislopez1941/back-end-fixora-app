@@ -1,11 +1,46 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, Query } from '@nestjs/common';
-import { ApiOperation, ApiBody, ApiResponse, ApiTags, ApiQuery } from '@nestjs/swagger';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Patch,
+  Param,
+  Delete,
+  Query,
+  Req,
+  UseGuards,
+  ForbiddenException,
+} from '@nestjs/common';
+import {
+  ApiOperation,
+  ApiBody,
+  ApiResponse,
+  ApiTags,
+  ApiQuery,
+  ApiBearerAuth,
+} from '@nestjs/swagger';
+import { AppJwtGuard } from '../../erp-integration/app-jwt.guard';
 import { IncomeService } from './income.service';
 import { CreateIncomeDto } from './dto/create-income.dto';
 import { UpdateIncomeDto } from './dto/update-income.dto';
 import { GetSalesTotalDto } from './dto/get-sales-total.dto';
 
+type AuthedRequest = { user: { sub: number | string } };
+
+/**
+ * Los ingresos son privados: todas las rutas piden el token de la app y solo entregan los del usuario del token.
+ * Las rutas conservan el id en la URL (o userId en el cuerpo) para no romper la app, pero debe ser el mismo del token.
+ */
+function ownId(req: AuthedRequest, id: number | string): number {
+  const me = Number(req.user.sub);
+  if (!Number.isFinite(me) || Number(id) !== me)
+    throw new ForbiddenException('Solo puedes ver tus propios ingresos');
+  return me;
+}
+
 @ApiTags('Income')
+@ApiBearerAuth()
+@UseGuards(AppJwtGuard)
 @Controller('income')
 export class IncomeController {
   constructor(private readonly incomeService: IncomeService) {}
@@ -30,7 +65,11 @@ export class IncomeController {
     status: 400,
     description: 'Validación fallida',
   })
-  getSalesTotal(@Body() getSalesTotalDto: GetSalesTotalDto) {
+  getSalesTotal(
+    @Req() req: AuthedRequest,
+    @Body() getSalesTotalDto: GetSalesTotalDto,
+  ) {
+    ownId(req, getSalesTotalDto.userId);
     return this.incomeService.getSalesTotal(getSalesTotalDto);
   }
 
@@ -57,28 +96,50 @@ export class IncomeController {
   @Get('professional/:professionalId/stats')
   @ApiOperation({
     summary: 'Obtener estadísticas de ingresos del profesional',
-    description: 'Retorna ingresos totales, trabajos completados, pendientes, promedio y transacciones recientes',
+    description:
+      'Retorna ingresos totales, trabajos completados, pendientes, promedio y transacciones recientes',
   })
-  @ApiQuery({ name: 'period', enum: ['day', 'week', 'month', 'year'], required: false })
-  @ApiResponse({ status: 200, description: 'Estadísticas obtenidas exitosamente' })
+  @ApiQuery({
+    name: 'period',
+    enum: ['day', 'week', 'month', 'year'],
+    required: false,
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Estadísticas obtenidas exitosamente',
+  })
   getProfessionalStats(
+    @Req() req: AuthedRequest,
     @Param('professionalId') professionalId: string,
     @Query('period') period?: string,
   ) {
-    return this.incomeService.getProfessionalStats(+professionalId, period || 'month');
+    return this.incomeService.getProfessionalStats(
+      ownId(req, professionalId),
+      period || 'month',
+    );
   }
 
   @Get('professional/:professionalId/transactions')
   @ApiOperation({
     summary: 'Obtener transacciones recientes del profesional',
-    description: 'Retorna lista de transacciones/trabajos completados y pendientes',
+    description:
+      'Retorna lista de transacciones/trabajos completados y pendientes',
   })
   @ApiQuery({ name: 'limit', required: false, type: Number })
-  @ApiResponse({ status: 200, description: 'Transacciones obtenidas exitosamente' })
+  @ApiResponse({
+    status: 200,
+    description: 'Transacciones obtenidas exitosamente',
+  })
   getProfessionalTransactions(
+    @Req() req: AuthedRequest,
     @Param('professionalId') professionalId: string,
     @Query('limit') limit?: string,
   ) {
-    return this.incomeService.getProfessionalTransactions(+professionalId, limit ? +limit : 10);
+    // Tope de 100 filas: antes no había límite máximo
+    const take = Math.min(Math.max(Number(limit) || 10, 1), 100);
+    return this.incomeService.getProfessionalTransactions(
+      ownId(req, professionalId),
+      take,
+    );
   }
 }

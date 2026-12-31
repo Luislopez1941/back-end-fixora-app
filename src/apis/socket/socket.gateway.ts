@@ -80,6 +80,15 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
         return;
       }
 
+      // Solo los chats propios: el userId del mensaje debe ser el del token de la conexión
+      if (Number(data.userId) !== Number(user.userId)) {
+        client.emit('get-chats-user-error', {
+          success: false,
+          message: 'Solo puedes ver tus propios chats',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
       console.log('Buscando chats para usuario:', data.userId);
       const chats = await this.socketService.getUserChatSummaries(data.userId);
       console.log('Chats encontrados:', chats.length);
@@ -282,8 +291,9 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
         return;
       }
 
-      const userId = data?.userId ? parseInt(data.userId) : user.userId;
-      await this.emitUnreadCount(userId, client.id);
+      // Siempre los conteos del usuario de la conexión (antes se podía pedir los de cualquiera)
+      void data;
+      await this.emitUnreadCount(Number(user.userId), client.id);
     } catch (error) {
       console.error('Error in handleGetUnreadCount:', error);
       client.emit('unread-count-error', {
@@ -524,6 +534,11 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
         return;
       }
 
+      // Solo su propia sala (user_<id>): entrar a la de otro dejaba recibir sus mensajes
+      if (data?.room !== `user_${user.userId}`) {
+        client.emit('error', { message: 'No puedes entrar a esa sala' });
+        return;
+      }
       client.join(data.room);
       client.emit('joined_room', { room: data.room });
 
@@ -615,6 +630,26 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
           code: 'INVALID_DATA',
         });
         console.log('========================================\n');
+        return;
+      }
+
+      // El mensaje sale a nombre del usuario de la conexión y solo en un chat donde están los dos
+      const chat = await this.prisma.chat.findUnique({
+        where: { id: Number(data.chat_id) },
+        select: { issuer_id: true, receiver_id: true },
+      });
+      const members = chat ? [chat.issuer_id, chat.receiver_id] : [];
+      if (
+        Number(data.issuer_id) !== Number(user.userId) ||
+        !members.includes(Number(data.issuer_id)) ||
+        !members.includes(Number(data.receiver_id))
+      ) {
+        client.emit('send-message-error', {
+          success: false,
+          message: 'No puedes enviar mensajes en este chat',
+          code: 'FORBIDDEN',
+          _tempId: (data as any)._tempId,
+        });
         return;
       }
 
@@ -805,6 +840,8 @@ export class SocketGateway implements OnGatewayConnection, OnGatewayDisconnect {
         this.logger.warn(`Invalid typing data from user ${user.email}:`, data);
         return;
       }
+      // "Escribiendo..." solo a nombre propio
+      if (Number(data.issuer_id) !== Number(user.userId)) return;
 
       // Reenviar el evento de typing al receptor
       const typingData = {

@@ -11,7 +11,15 @@ import {
   ValidationPipe,
   BadRequestException,
   ParseIntPipe,
+  Req,
+  UseGuards,
+  NotFoundException,
 } from '@nestjs/common';
+import {
+  SessionGuard,
+  AuthedRequest,
+  assertSelf,
+} from '../../common/auth/session';
 import {
   ApiTags,
   ApiOperation,
@@ -84,7 +92,10 @@ export class UserController {
     @Body()
     rawBody: unknown,
   ): Promise<UserResponseDto> {
-    console.log('[DEBUG /user/create-client] Raw body:', JSON.stringify(rawBody, null, 2));
+    console.log(
+      '[DEBUG /user/create-client] Raw body:',
+      JSON.stringify(rawBody, null, 2),
+    );
 
     const dto = plainToInstance(CreateClientUserDto, rawBody);
     const errors = await validate(dto);
@@ -95,7 +106,10 @@ export class UserController {
         constraints: e.constraints,
         value: e.value,
       }));
-      console.error('[DEBUG /user/create-client] Validation errors:', JSON.stringify(mapped, null, 2));
+      console.error(
+        '[DEBUG /user/create-client] Validation errors:',
+        JSON.stringify(mapped, null, 2),
+      );
       throw new BadRequestException({
         statusCode: 400,
         message: 'Datos inválidos',
@@ -109,7 +123,8 @@ export class UserController {
   @Get('public-profile/:id')
   @ApiOperation({
     summary: 'Perfil público de un profesional (lo que ve un cliente)',
-    description: 'Solo datos públicos: sin correo, teléfono, DNI, ingresos, trabajos ni propuestas.',
+    description:
+      'Solo datos públicos: sin correo, teléfono, DNI, ingresos, trabajos ni propuestas.',
   })
   getPublicProfile(@Param('id', ParseIntPipe) id: number) {
     return this.userService.findPublicProfile(id);
@@ -126,7 +141,13 @@ export class UserController {
     status: 200,
     description: 'Usuario con reviews y propuestas obtenido exitosamente',
   })
-  getUserByIdMyProfile(@Param('type') type: string, @Param('id') id: string) {
+  @UseGuards(SessionGuard)
+  getUserByIdMyProfile(
+    @Req() req: AuthedRequest,
+    @Param('type') type: string,
+    @Param('id') id: string,
+  ) {
+    assertSelf(req, id);
     return this.userService.findUserWithReviewsAndProposals(+id);
   }
 
@@ -141,7 +162,8 @@ export class UserController {
     description: 'Lista de usuarios obtenida exitosamente',
   })
   findAll() {
-    return this.userService.findAll();
+    // Desactivada: listaba a todos los usuarios sin sesión y ninguna app la usa
+    throw new NotFoundException('Ruta desactivada');
   }
 
   @Post('search')
@@ -174,10 +196,14 @@ export class UserController {
     type: UserResponseDto,
   })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
+  @UseGuards(SessionGuard)
   async findOne(
+    @Req() req: AuthedRequest,
     @Param('type') type: string,
     @Param('id') id: string,
   ): Promise<UserResponseDto> {
+    // Datos completos de la cuenta: solo el propio usuario (el perfil público está en public-profile/:id)
+    assertSelf(req, id);
     return this.userService.getUserById(+id);
   }
 
@@ -194,11 +220,14 @@ export class UserController {
     type: UserResponseDto,
   })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
+  @UseGuards(SessionGuard)
   async update(
+    @Req() req: AuthedRequest,
     @Param('type') type: string,
     @Param('id') id: string,
     @Body() updateUserDto: UpdateUserDto,
   ): Promise<UserResponseDto> {
+    assertSelf(req, id, 'Solo puedes editar tu propia cuenta');
     return this.userService.updateUser(+id, updateUserDto);
   }
 
@@ -215,11 +244,14 @@ export class UserController {
     type: UserResponseDto,
   })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
+  @UseGuards(SessionGuard)
   async updatePut(
+    @Req() req: AuthedRequest,
     @Param('type') type: string,
     @Param('id') id: string,
     @Body(ValidationPipe) updateUserDto: UpdateUserDto,
   ): Promise<UserResponseDto> {
+    assertSelf(req, id, 'Solo puedes editar tu propia cuenta');
     return this.userService.updateUser(+id, updateUserDto);
   }
 
@@ -231,7 +263,9 @@ export class UserController {
   @ApiBearerAuth()
   @ApiResponse({ status: 200, description: 'Usuario eliminado exitosamente' })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
-  remove(@Param('id') id: string) {
+  @UseGuards(SessionGuard)
+  remove(@Req() req: AuthedRequest, @Param('id') id: string) {
+    assertSelf(req, id, 'Solo puedes eliminar tu propia cuenta');
     return this.userService.remove(+id);
   }
 
@@ -444,8 +478,10 @@ export class UserController {
     summary: 'Usuario raw',
     description: 'Obtiene el usuario sin procesar para debug',
   })
-  async rawUser(@Param('id') id: string) {
-    return this.userService.rawUser(+id);
+  rawUser(@Param('id') id: string) {
+    // Desactivada: era de depuración y devolvía la fila completa (incluida la contraseña cifrada)
+    void id;
+    throw new NotFoundException('Ruta desactivada');
   }
 
   @Patch('update-rating/:userId')
@@ -459,11 +495,15 @@ export class UserController {
     description: 'Calificación actualizada exitosamente',
   })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
-  async updateRating(
+  updateRating(
     @Param('userId') userId: string,
     @Body() body: { rating: number },
   ) {
-    return this.userService.updateRating(+userId, body.rating);
+    // Desactivada: permitía a cualquiera ponerle la calificación que quisiera a otro usuario. La calificación
+    // se recalcula sola con las reseñas.
+    void userId;
+    void body;
+    throw new NotFoundException('Ruta desactivada');
   }
 
   @Post('fix-location/:id')
@@ -474,7 +514,12 @@ export class UserController {
   @ApiBearerAuth()
   @ApiResponse({ status: 200, description: 'Ubicación corregida exitosamente' })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
-  async fixStructuredLocation(@Param('id') id: string) {
+  @UseGuards(SessionGuard)
+  async fixStructuredLocation(
+    @Req() req: AuthedRequest,
+    @Param('id') id: string,
+  ) {
+    assertSelf(req, id);
     return this.userService.fixStructuredLocation(+id);
   }
 
@@ -483,12 +528,22 @@ export class UserController {
     summary: 'Estadísticas del profesional',
     description: 'Obtiene estadísticas de ingresos y trabajos del profesional',
   })
-  @ApiQuery({ name: 'period', required: false, enum: ['day', 'week', 'month', 'year'] })
-  @ApiResponse({ status: 200, description: 'Estadísticas obtenidas exitosamente' })
+  @ApiQuery({
+    name: 'period',
+    required: false,
+    enum: ['day', 'week', 'month', 'year'],
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Estadísticas obtenidas exitosamente',
+  })
+  @UseGuards(SessionGuard)
   async getProfessionalStats(
+    @Req() req: AuthedRequest,
     @Param('userId') userId: string,
     @Query('period') period: 'day' | 'week' | 'month' | 'year' = 'month',
   ) {
+    assertSelf(req, userId, 'Solo puedes ver tus propios ingresos');
     return this.userService.getProfessionalStats(+userId, period);
   }
 
@@ -498,11 +553,17 @@ export class UserController {
     description: 'Obtiene las transacciones recientes del profesional',
   })
   @ApiQuery({ name: 'limit', required: false, type: Number })
-  @ApiResponse({ status: 200, description: 'Transacciones obtenidas exitosamente' })
+  @ApiResponse({
+    status: 200,
+    description: 'Transacciones obtenidas exitosamente',
+  })
+  @UseGuards(SessionGuard)
   async getProfessionalTransactions(
+    @Req() req: AuthedRequest,
     @Param('userId') userId: string,
     @Query('limit') limit: string = '10',
   ) {
+    assertSelf(req, userId, 'Solo puedes ver tus propios ingresos');
     return this.userService.getProfessionalTransactions(+userId, +limit);
   }
 }

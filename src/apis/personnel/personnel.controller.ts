@@ -7,13 +7,30 @@ import {
   Param,
   Delete,
   ParseIntPipe,
+  Req,
+  UseGuards,
+  ForbiddenException,
+  NotFoundException,
 } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import {
+  SessionGuard,
+  AuthedRequest,
+  assertSelf,
+  me,
+} from '../../common/auth/session';
+import {
+  assertCompanyAccess,
+  branchCompanyId,
+  hasCompanyAccess,
+} from '../../common/auth/access';
 import {
   ApiBody,
   ApiOperation,
   ApiParam,
   ApiResponse,
   ApiTags,
+  ApiBearerAuth,
 } from '@nestjs/swagger';
 import { PersonnelService } from './personnel.service';
 import { CreatePersonnelDto } from './dto/create-personnel.dto';
@@ -23,7 +40,22 @@ import { TransferPersonnelDto } from './dto/transfer-personnel.dto';
 @ApiTags('Personal')
 @Controller('personnel')
 export class PersonnelController {
-  constructor(private readonly personnelService: PersonnelService) {}
+  constructor(
+    private readonly personnelService: PersonnelService,
+    private readonly prisma: PrismaService,
+  ) {}
+
+  /** Personal: lo administra quien tiene acceso a su empresa, o el usuario dueño del registro. */
+  private async assertPersonnelAccess(req: AuthedRequest, id: number) {
+    const p = await this.prisma.personnel.findUnique({
+      where: { id },
+      select: { user_id: true, company_id: true },
+    });
+    if (!p) throw new NotFoundException('Personal no encontrado');
+    if (p.user_id === me(req)) return;
+    if (await hasCompanyAccess(this.prisma, me(req), p.company_id)) return;
+    throw new ForbiddenException('No tienes acceso a este personal');
+  }
 
   @Post('create')
   @ApiOperation({
@@ -38,7 +70,24 @@ export class PersonnelController {
     status: 404,
     description: 'Usuario, empresa o sucursal no encontrados',
   })
-  create(@Body() createPersonnelDto: CreatePersonnelDto) {
+  @UseGuards(SessionGuard)
+  @ApiBearerAuth()
+  async create(
+    @Req() req: AuthedRequest,
+    @Body() createPersonnelDto: CreatePersonnelDto,
+  ) {
+    const companyId =
+      createPersonnelDto.company_id ??
+      (createPersonnelDto.branch_id
+        ? await branchCompanyId(this.prisma, createPersonnelDto.branch_id)
+        : null);
+    if (companyId) await assertCompanyAccess(this.prisma, req, companyId);
+    else
+      assertSelf(
+        req,
+        createPersonnelDto.user_id,
+        'Solo puedes crear personal tuyo',
+      );
     return this.personnelService.create(createPersonnelDto);
   }
 
@@ -64,8 +113,23 @@ export class PersonnelController {
     description: 'ID según el tipo (usuario, empresa o sucursal)',
     example: 1,
   })
-  findByTypeAndId(@Param('type') type: string, @Param('id') id: string) {
-    return this.personnelService.findByTypeAndId(type, +id);
+  @UseGuards(SessionGuard)
+  @ApiBearerAuth()
+  async findByTypeAndId(
+    @Req() req: AuthedRequest,
+    @Param('type') type: string,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    const t = (type ?? '').trim().toLowerCase();
+    if (t === 'company') await assertCompanyAccess(this.prisma, req, id);
+    else if (t === 'company_branch' || t === 'company-branch')
+      await assertCompanyAccess(
+        this.prisma,
+        req,
+        await branchCompanyId(this.prisma, id),
+      );
+    else assertSelf(req, id);
+    return this.personnelService.findByTypeAndId(type, id);
   }
 
   @Get('get-by-id/:id')
@@ -73,30 +137,63 @@ export class PersonnelController {
   @ApiParam({ name: 'id', description: 'ID del personal', example: 1 })
   @ApiResponse({ status: 200, description: 'Personal obtenido exitosamente' })
   @ApiResponse({ status: 404, description: 'Personal no encontrado' })
-  getById(@Param('id', ParseIntPipe) id: number) {
+  @UseGuards(SessionGuard)
+  @ApiBearerAuth()
+  async getById(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    await this.assertPersonnelAccess(req, id);
     return this.personnelService.findOne(id);
   }
 
   @Patch('update/:id')
-  update(
-    @Param('id') id: string,
+  @UseGuards(SessionGuard)
+  @ApiBearerAuth()
+  async update(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
     @Body() updatePersonnelDto: UpdatePersonnelDto,
   ) {
+    await this.assertPersonnelAccess(req, id);
     return this.personnelService.update(+id, updatePersonnelDto);
   }
 
   @Patch(':id/transfer')
-  transfer(@Param('id') id: string, @Body() transferDto: TransferPersonnelDto) {
+  @UseGuards(SessionGuard)
+  @ApiBearerAuth()
+  async transfer(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() transferDto: TransferPersonnelDto,
+  ) {
+    await this.assertPersonnelAccess(req, id);
+    // Solo se puede mover a una empresa propia, y queda registrado quién lo movió de verdad
+    if (transferDto.to_company_id)
+      await assertCompanyAccess(this.prisma, req, transferDto.to_company_id);
+    transferDto.moved_by_user_id = me(req);
     return this.personnelService.transfer(+id, transferDto);
   }
 
   @Get(':id/transfers')
-  getTransfers(@Param('id') id: string) {
+  @UseGuards(SessionGuard)
+  @ApiBearerAuth()
+  async getTransfers(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    await this.assertPersonnelAccess(req, id);
     return this.personnelService.getTransfers(+id);
   }
 
   @Delete(':id')
-  remove(@Param('id') id: string) {
+  @UseGuards(SessionGuard)
+  @ApiBearerAuth()
+  async remove(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    await this.assertPersonnelAccess(req, id);
     return this.personnelService.remove(+id);
   }
 

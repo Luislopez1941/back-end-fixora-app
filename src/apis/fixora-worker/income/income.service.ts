@@ -2,9 +2,36 @@ import { Injectable } from '@nestjs/common';
 import { CreateIncomeDto } from './dto/create-income.dto';
 import { UpdateIncomeDto } from './dto/update-income.dto';
 import { GetSalesTotalDto, PeriodType } from './dto/get-sales-total.dto';
-import { PrismaService } from 'src/prisma/prisma.service';
+import { PrismaService } from '../../../prisma/prisma.service';
 
 /** Ventas que cuentan como ingreso: citas cobradas y ventas de productos (punto de venta / inventario). */
+type StatsRow = Record<
+  | 'completed_sum'
+  | 'completed_count'
+  | 'pending_sum'
+  | 'pending_count'
+  | 'p_today_sum'
+  | 'p_previous_sum'
+  | 'period_sum'
+  | 'period_count'
+  | 'courtesy_count'
+  | 's_today_sum'
+  | 's_previous_sum',
+  bigint | number | string | null
+>;
+
+type ProposalRow = {
+  id: number;
+  price_total: number | null;
+  status: string;
+  title: string;
+  created_at: Date;
+  updated_at: Date;
+  issuer_id: number;
+  first_name: string | null;
+  second_name: string | null;
+};
+
 const incomeSalesWhere = (sellerId: number) => ({
   seller_user_id: sellerId,
   status: 'paid' as const,
@@ -86,34 +113,6 @@ export class IncomeService {
     };
   }
 
-  /**
-   * Ingreso cobrado en [from, to): propuestas aceptadas + citas cobradas. Las cortesías se guardan en $0, así que
-   * sumarlas no cambia el total: la suma se hace completa en la base sin traer filas.
-   */
-  private async incomeInRange(professionalId: number, from: Date, to: Date) {
-    const [proposals, sales] = await Promise.all([
-      this.prisma.jobProposal.aggregate({
-        where: {
-          receiver_id: professionalId,
-          status: 'accepted',
-          updated_at: { gte: from, lt: to },
-        },
-        _sum: { price_total: true },
-      }),
-      this.prisma.sale.aggregate({
-        where: {
-          ...incomeSalesWhere(professionalId),
-          created_at: { gte: from, lt: to },
-        },
-        _sum: { total: true },
-      }),
-    ]);
-    return (
-      Number(proposals._sum.price_total ?? 0) / 100 +
-      Number(sales._sum.total ?? 0)
-    );
-  }
-
   async getProfessionalStats(professionalId: number, period: string) {
     const now = new Date();
     let startDate: Date;
@@ -154,70 +153,56 @@ export class IncomeService {
       previousStart.setFullYear(previousStart.getFullYear() - 1);
     else previousStart.setMonth(previousStart.getMonth() - 1);
 
-    // Todo se suma y cuenta en la base (antes se traían todas las filas del periodo): con miles de trabajos al año
-    // la respuesta sigue siendo instantánea. Índices: JobProposal(receiver_id, status, updated_at) y
-    // sales(seller_user_id, status, created_at).
-    const appointmentSalesWhere = incomeSalesWhere(professionalId);
-    const [
-      completedAgg,
-      pendingAgg,
-      appointmentAgg,
-      courtesyCount,
-      todayProposalAgg,
-      todaySalesAgg,
-      previousIncome,
-    ] = await Promise.all([
-      // Propuestas aceptadas (trabajos completados) - receiver_id es el profesional
-      this.prisma.jobProposal.aggregate({
-        where: {
-          receiver_id: professionalId,
-          status: 'accepted',
-          updated_at: { gte: startDate, lte: now },
-        },
-        _sum: { price_total: true },
-        _count: { _all: true },
-      }),
-      // Propuestas pendientes (por cobrar): cuántas y por cuánto
-      this.prisma.jobProposal.aggregate({
-        where: { receiver_id: professionalId, status: 'active' },
-        _sum: { price_total: true },
-        _count: { _all: true },
-      }),
-      // Citas completadas (cada una genera una venta al completarse); las cortesías van en $0 y no suman
-      this.prisma.sale.aggregate({
-        where: {
-          ...appointmentSalesWhere,
-          created_at: { gte: startDate, lte: now },
-        },
-        _sum: { total: true },
-        _count: { _all: true },
-      }),
-      // Cortesías del periodo: cuentan como trabajo completado pero no como trabajo cobrado
-      this.prisma.sale.count({
-        where: {
-          ...appointmentSalesWhere,
-          created_at: { gte: startDate, lte: now },
-          metadata: { path: ['courtesy'], equals: true },
-        },
-      }),
-      // Ingresos de hoy
-      this.prisma.jobProposal.aggregate({
-        where: {
-          receiver_id: professionalId,
-          status: 'accepted',
-          updated_at: { gte: todayStart, lte: now },
-        },
-        _sum: { price_total: true },
-      }),
-      this.prisma.sale.aggregate({
-        where: {
-          ...appointmentSalesWhere,
-          created_at: { gte: todayStart, lte: now },
-        },
-        _sum: { total: true },
-      }),
-      this.incomeInRange(professionalId, previousStart, startDate),
-    ]);
+    // Una sola ida a la base (antes 8 consultas: con 5 conexiones por proceso iban en 2 tandas). Las sumas se hacen
+    // en SQL con FILTER sobre las mismas condiciones de antes; los valores van como parámetros, nunca concatenados.
+    // Índices: JobProposal(receiver_id, status, updated_at) y sales(seller_user_id, status, created_at).
+    const [row] = await this.prisma.$queryRaw<StatsRow[]>`
+      WITH p AS (
+        SELECT
+          COALESCE(SUM(price_total) FILTER (WHERE status = 'accepted' AND updated_at >= ${startDate} AND updated_at <= ${now}), 0) AS completed_sum,
+          COUNT(*) FILTER (WHERE status = 'accepted' AND updated_at >= ${startDate} AND updated_at <= ${now}) AS completed_count,
+          COALESCE(SUM(price_total) FILTER (WHERE status = 'active'), 0) AS pending_sum,
+          COUNT(*) FILTER (WHERE status = 'active') AS pending_count,
+          COALESCE(SUM(price_total) FILTER (WHERE status = 'accepted' AND updated_at >= ${todayStart} AND updated_at <= ${now}), 0) AS today_sum,
+          COALESCE(SUM(price_total) FILTER (WHERE status = 'accepted' AND updated_at >= ${previousStart} AND updated_at < ${startDate}), 0) AS previous_sum
+        FROM "JobProposal"
+        WHERE receiver_id = ${professionalId} AND status IN ('accepted', 'active')
+      ),
+      s AS (
+        SELECT
+          COALESCE(SUM(total) FILTER (WHERE created_at >= ${startDate} AND created_at <= ${now}), 0) AS period_sum,
+          COUNT(*) FILTER (WHERE created_at >= ${startDate} AND created_at <= ${now}) AS period_count,
+          COUNT(*) FILTER (WHERE created_at >= ${startDate} AND created_at <= ${now} AND metadata #> '{courtesy}' = 'true'::jsonb) AS courtesy_count,
+          COALESCE(SUM(total) FILTER (WHERE created_at >= ${todayStart} AND created_at <= ${now}), 0) AS today_sum,
+          COALESCE(SUM(total) FILTER (WHERE created_at >= ${previousStart} AND created_at < ${startDate}), 0) AS previous_sum
+        FROM sales
+        WHERE seller_user_id = ${professionalId}
+          AND status = 'paid'
+          AND (reservation_id IS NOT NULL OR metadata #> '{source}' = '"pos"'::jsonb)
+      )
+      SELECT
+        p.completed_sum, p.completed_count, p.pending_sum, p.pending_count, p.today_sum AS p_today_sum,
+        p.previous_sum AS p_previous_sum, s.period_sum, s.period_count, s.courtesy_count, s.today_sum AS s_today_sum,
+        s.previous_sum AS s_previous_sum
+      FROM p, s`;
+    const n = (v: unknown) => Number(v ?? 0);
+    // price_total está en centavos; sales.total en pesos
+    const completedAgg = {
+      _sum: { price_total: n(row.completed_sum) },
+      _count: { _all: n(row.completed_count) },
+    };
+    const pendingAgg = {
+      _sum: { price_total: n(row.pending_sum) },
+      _count: { _all: n(row.pending_count) },
+    };
+    const appointmentAgg = {
+      _sum: { total: n(row.period_sum) },
+      _count: { _all: n(row.period_count) },
+    };
+    const courtesyCount = n(row.courtesy_count);
+    const todayProposalAgg = { _sum: { price_total: n(row.p_today_sum) } };
+    const todaySalesAgg = { _sum: { total: n(row.s_today_sum) } };
+    const previousIncome = n(row.p_previous_sum) / 100 + n(row.s_previous_sum);
 
     const pendingProposals = pendingAgg._count._all;
     const pendingAmount = Number(pendingAgg._sum.price_total ?? 0) / 100;
@@ -261,44 +246,49 @@ export class IncomeService {
     professionalId: number,
     limit: number = 10,
   ) {
-    const proposals = await this.prisma.jobProposal.findMany({
-      where: {
-        receiver_id: professionalId,
-        status: {
-          in: ['accepted', 'active'],
+    // Propuestas (con el nombre del cliente) y ventas (con cliente, tienda y líneas) salen en paralelo, cada una en
+    // una sola consulta: antes eran ~5 idas a la base una tras otra.
+    const [proposals, sales] = await Promise.all([
+      this.prisma.$queryRaw<ProposalRow[]>`
+        SELECT p.id, p.price_total, p.status::text AS status, p.title, p.created_at, p.updated_at, p.issuer_id,
+               u.first_name, u.second_name
+        FROM "JobProposal" p
+        LEFT JOIN users u ON u.id = p.issuer_id
+        WHERE p.receiver_id = ${professionalId} AND p.status IN ('accepted', 'active')
+        ORDER BY p.updated_at DESC
+        LIMIT ${limit}`,
+      this.prisma.sale.findMany({
+        relationLoadStrategy: 'join',
+        where: incomeSalesWhere(professionalId),
+        select: {
+          id: true,
+          public_code: true,
+          total: true,
+          metadata: true,
+          created_at: true,
+          reservation_id: true,
+          customer: { select: { first_name: true, second_name: true } },
+          company: { select: { legal_name: true, trade_name: true } },
+          lines: {
+            select: { title: true, item_type: true, quantity: true },
+            orderBy: { line_no: 'asc' },
+          },
         },
-      },
-      select: {
-        id: true,
-        price_total: true,
-        status: true,
-        title: true,
-        created_at: true,
-        updated_at: true,
-        issuer_id: true,
-      },
-      orderBy: {
-        updated_at: 'desc',
-      },
-      take: limit,
-    });
+        orderBy: { created_at: 'desc' },
+        take: limit,
+      }),
+    ]);
 
-    // Obtener nombres de clientes
-    const issuerIds = [...new Set(proposals.map((p) => p.issuer_id))];
-    const users = await this.prisma.user.findMany({
-      where: { id: { in: issuerIds } },
-      select: { id: true, first_name: true, second_name: true },
-    });
-
-    const userMap = new Map(
-      users.map((u) => [u.id, `${u.first_name} ${u.second_name || ''}`.trim()]),
-    );
+    const clientName = (p: ProposalRow) =>
+      p.first_name == null
+        ? 'Cliente'
+        : `${p.first_name} ${p.second_name || ''}`.trim() || 'Cliente';
 
     const fromProposals = proposals.map((proposal) => ({
       id: proposal.id,
       key: `proposal-${proposal.id}`,
       source: 'proposal' as const,
-      client: userMap.get(proposal.issuer_id) || 'Cliente',
+      client: clientName(proposal),
       jobTitle: proposal.title,
       amount: Number(proposal.price_total) / 100,
       courtesy: false,
@@ -306,25 +296,6 @@ export class IncomeService {
       status: proposal.status === 'accepted' ? 'completed' : 'pending',
     }));
 
-    const sales = await this.prisma.sale.findMany({
-      where: incomeSalesWhere(professionalId),
-      select: {
-        id: true,
-        public_code: true,
-        total: true,
-        metadata: true,
-        created_at: true,
-        reservation_id: true,
-        customer: { select: { first_name: true, second_name: true } },
-        company: { select: { legal_name: true, trade_name: true } },
-        lines: {
-          select: { title: true, item_type: true, quantity: true },
-          orderBy: { line_no: 'asc' },
-        },
-      },
-      orderBy: { created_at: 'desc' },
-      take: limit,
-    });
     const fromAppointments = sales.map((sale) => {
       const meta = (sale.metadata ?? {}) as Record<string, unknown>;
       const courtesy = meta.courtesy === true;

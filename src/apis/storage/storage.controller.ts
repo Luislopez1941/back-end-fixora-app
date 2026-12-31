@@ -1,8 +1,31 @@
-import { Controller, Post, Get, Delete, Param, Body } from '@nestjs/common';
+import {
+  Controller,
+  Post,
+  Get,
+  Delete,
+  Param,
+  Body,
+  CanActivate,
+  Injectable,
+  NotFoundException,
+  UseGuards,
+} from '@nestjs/common';
+
+/**
+ * Rutas de prueba de almacenamiento: crear buckets, listarlos y subir archivos sin sesión. Ninguna app las usa,
+ * así que quedan desactivadas (404). Para volver a usarlas en local, quita @UseGuards(StorageDisabledGuard).
+ */
+@Injectable()
+class StorageDisabledGuard implements CanActivate {
+  canActivate(): boolean {
+    throw new NotFoundException('Ruta desactivada');
+  }
+}
 import { ApiTags, ApiOperation, ApiResponse, ApiBody } from '@nestjs/swagger';
 import { SupabaseStorageService } from './supabase-storage.service';
 
 @ApiTags('Storage')
+@UseGuards(StorageDisabledGuard)
 @Controller('storage')
 export class StorageController {
   constructor(private readonly storageService: SupabaseStorageService) {}

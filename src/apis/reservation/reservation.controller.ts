@@ -10,7 +10,21 @@ import {
   Logger,
   ParseIntPipe,
   Query,
+  Req,
+  UseGuards,
 } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import {
+  SessionGuard,
+  AuthedRequest,
+  assertSelf,
+  assertOneOf,
+} from '../../common/auth/session';
+import {
+  assertCompanyAccess,
+  assertReservationAccess,
+  branchCompanyId,
+} from '../../common/auth/access';
 import {
   ApiTags,
   ApiOperation,
@@ -34,7 +48,10 @@ import {
 export class ReservationController {
   private readonly logger = new Logger(ReservationController.name);
 
-  constructor(private readonly reservationService: ReservationService) {}
+  constructor(
+    private readonly reservationService: ReservationService,
+    private readonly prisma: PrismaService,
+  ) {}
 
   @Get('statuses')
   @ApiOperation({
@@ -75,9 +92,17 @@ export class ReservationController {
   @ApiResponse({ status: 201, description: 'Reservación creada exitosamente' })
   @ApiResponse({ status: 400, description: 'Datos inválidos' })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
+  @UseGuards(SessionGuard)
   async create(
+    @Req() req: AuthedRequest,
     @Body(ValidationPipe) createReservationDto: CreateReservationDto,
   ) {
+    // Quien agenda debe ser el cliente o el profesional de la cita
+    assertOneOf(
+      req,
+      [createReservationDto.issuer_id, createReservationDto.receiver_id],
+      'Solo puedes agendar citas tuyas',
+    );
     try {
       return await this.reservationService.create(createReservationDto);
     } catch (error) {
@@ -91,8 +116,10 @@ export class ReservationController {
 
   @Get('busy/:professionalId')
   @ApiOperation({
-    summary: 'Horas ocupadas de un profesional (para elegir horario al reservar)',
-    description: 'Solo fecha y horas de las citas activas; sin datos de clientes. Rango opcional ?from=YYYY-MM-DD&to=YYYY-MM-DD.',
+    summary:
+      'Horas ocupadas de un profesional (para elegir horario al reservar)',
+    description:
+      'Solo fecha y horas de las citas activas; sin datos de clientes. Rango opcional ?from=YYYY-MM-DD&to=YYYY-MM-DD.',
   })
   busySlots(
     @Param('professionalId', ParseIntPipe) professionalId: number,
@@ -110,7 +137,12 @@ export class ReservationController {
   })
   @ApiParam({ name: 'id', description: 'ID del usuario', type: Number })
   @ApiResponse({ status: 200, description: 'Citas próximas obtenidas' })
-  async findUpcomingByUser(@Param('id', ParseIntPipe) id: number) {
+  @UseGuards(SessionGuard)
+  async findUpcomingByUser(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    assertSelf(req, id, 'Solo puedes ver tus propias citas');
     return this.reservationService.findUpcomingByUserId(id);
   }
 
@@ -121,14 +153,21 @@ export class ReservationController {
       'Devuelve citas concluidas, canceladas, rechazadas y citas activas vencidas.',
   })
   @ApiParam({ name: 'id', description: 'ID del usuario', type: Number })
-  @ApiQuery({ name: 'limit', required: false, description: 'Máximo de citas (por defecto 100, tope 500)' })
+  @ApiQuery({
+    name: 'limit',
+    required: false,
+    description: 'Máximo de citas (por defecto 100, tope 500)',
+  })
   @ApiQuery({ name: 'page', required: false, description: 'Página (desde 1)' })
   @ApiResponse({ status: 200, description: 'Historial obtenido' })
+  @UseGuards(SessionGuard)
   async findHistoryByUser(
+    @Req() req: AuthedRequest,
     @Param('id', ParseIntPipe) id: number,
     @Query('limit') limit?: string,
     @Query('page') page?: string,
   ) {
+    assertSelf(req, id, 'Solo puedes ver tus propias citas');
     return this.reservationService.findHistoryByUserId(id, {
       limit: limit ? Number(limit) : undefined,
       page: page ? Number(page) : undefined,
@@ -156,8 +195,23 @@ export class ReservationController {
     description: 'Reservaciones obtenidas exitosamente',
   })
   @ApiResponse({ status: 404, description: 'Recurso no encontrado' })
-  async findByTypeAndId(@Param('type') type: string, @Param('id') id: string) {
-    return this.reservationService.findByTypeAndId(type, +id);
+  @UseGuards(SessionGuard)
+  async findByTypeAndId(
+    @Req() req: AuthedRequest,
+    @Param('type') type: string,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    // Mis citas, o la agenda de una empresa/sucursal donde soy dueño o miembro activo
+    const t = (type ?? '').trim().toLowerCase();
+    if (t === 'company') await assertCompanyAccess(this.prisma, req, id);
+    else if (t === 'company_branch' || t === 'company-branch')
+      await assertCompanyAccess(
+        this.prisma,
+        req,
+        await branchCompanyId(this.prisma, id),
+      );
+    else assertSelf(req, id, 'Solo puedes ver tus propias citas');
+    return this.reservationService.findByTypeAndId(type, id);
   }
 
   @Get('detail/:id')
@@ -172,7 +226,12 @@ export class ReservationController {
     description: 'Detalle de la reservación con ubicación y mapa',
   })
   @ApiResponse({ status: 404, description: 'Reservación no encontrada' })
-  async findOne(@Param('id', ParseIntPipe) id: number) {
+  @UseGuards(SessionGuard)
+  async findOne(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    await assertReservationAccess(this.prisma, req, id);
     return this.reservationService.findOne(id);
   }
 
@@ -184,10 +243,14 @@ export class ReservationController {
   })
   @ApiParam({ name: 'id', description: 'ID de la reservación', type: Number })
   @ApiBody({ type: ReportAttendanceDto })
+  @UseGuards(SessionGuard)
   async reportAttendance(
+    @Req() req: AuthedRequest,
     @Param('id', ParseIntPipe) id: number,
     @Body(ValidationPipe) body: ReportAttendanceDto,
   ) {
+    assertSelf(req, body.reporter_user_id, 'Solo puedes reportar a tu nombre');
+    await assertReservationAccess(this.prisma, req, id);
     return this.reservationService.reportAttendance(
       id,
       body.reporter_user_id,
@@ -196,10 +259,13 @@ export class ReservationController {
   }
 
   @Patch('update/:id')
-  update(
+  @UseGuards(SessionGuard)
+  async update(
+    @Req() req: AuthedRequest,
     @Param('id', ParseIntPipe) id: number,
     @Body(ValidationPipe) updateReservationDto: UpdateReservationDto,
   ) {
+    await assertReservationAccess(this.prisma, req, id);
     return this.reservationService.update(+id, updateReservationDto);
   }
 
@@ -214,10 +280,13 @@ export class ReservationController {
   @ApiResponse({ status: 201, description: 'Venta creada; cita actualizada' })
   @ApiResponse({ status: 400, description: 'Datos inválidos o cita sin ítem' })
   @ApiResponse({ status: 404, description: 'Cita no encontrada' })
-  createSale(
+  @UseGuards(SessionGuard)
+  async createSale(
+    @Req() req: AuthedRequest,
     @Param('reservationId', ParseIntPipe) reservationId: number,
     @Body(ValidationPipe) createSaleDto: CreateSaleDto,
   ) {
+    await assertReservationAccess(this.prisma, req, reservationId);
     return this.reservationService.createSale(reservationId, createSaleDto);
   }
 
@@ -243,10 +312,14 @@ export class ReservationController {
   })
   @ApiResponse({ status: 400, description: 'Datos inválidos' })
   @ApiResponse({ status: 404, description: 'Reservación no encontrada' })
+  @UseGuards(SessionGuard)
   async completeWork(
+    @Req() req: AuthedRequest,
     @Param('id', ParseIntPipe) id: number,
     @Body() body: { worker_id: number },
   ) {
+    assertSelf(req, body?.worker_id, 'Solo puedes completar a tu nombre');
+    await assertReservationAccess(this.prisma, req, id);
     return this.reservationService.completeWork(id, body.worker_id);
   }
 
@@ -279,7 +352,9 @@ export class ReservationController {
   })
   @ApiResponse({ status: 400, description: 'Datos inválidos' })
   @ApiResponse({ status: 404, description: 'Reservación no encontrada' })
+  @UseGuards(SessionGuard)
   async reviewService(
+    @Req() req: AuthedRequest,
     @Param('id', ParseIntPipe) id: number,
     @Body()
     body: {
@@ -288,6 +363,14 @@ export class ReservationController {
       comment?: string;
     },
   ) {
+    // Solo el cliente de la cita la califica
+    assertSelf(req, body?.client_id, 'Solo puedes calificar a tu nombre');
+    const r = await assertReservationAccess(this.prisma, req, id);
+    assertSelf(
+      req,
+      r.issuer_id,
+      'Solo el cliente de la cita puede calificarla',
+    );
     return this.reservationService.reviewService(
       id,
       body.client_id,
@@ -324,7 +407,9 @@ export class ReservationController {
   })
   @ApiResponse({ status: 400, description: 'Datos inválidos' })
   @ApiResponse({ status: 404, description: 'Reservación no encontrada' })
+  @UseGuards(SessionGuard)
   async reportProblem(
+    @Req() req: AuthedRequest,
     @Param('id', ParseIntPipe) id: number,
     @Body()
     body: {
@@ -333,6 +418,8 @@ export class ReservationController {
       notes?: string;
     },
   ) {
+    assertSelf(req, body?.worker_id, 'Solo puedes reportar a tu nombre');
+    await assertReservationAccess(this.prisma, req, id);
     return this.reservationService.reportProblem(
       id,
       body.worker_id,

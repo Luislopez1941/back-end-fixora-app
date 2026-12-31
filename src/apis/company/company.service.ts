@@ -722,6 +722,15 @@ export class CompanyService {
     }
   }
 
+  /** Dueño de la empresa (para comprobar que quien la edita o borra es el dueño). null si no existe. */
+  async ownerOf(id: number): Promise<number | null> {
+    const row = await this.prisma.company.findUnique({
+      where: { id },
+      select: { owner_user_id: true },
+    });
+    return row?.owner_user_id ?? null;
+  }
+
   async remove(id: number) {
     const existing = await this.prisma.company.findUnique({
       where: { id },

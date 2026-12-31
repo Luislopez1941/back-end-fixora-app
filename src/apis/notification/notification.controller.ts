@@ -7,22 +7,48 @@ import {
   Param,
   Delete,
   Query,
+  Req,
+  UseGuards,
+  NotFoundException,
+  ParseIntPipe,
 } from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import {
+  SessionGuard,
+  AuthedRequest,
+  assertSelf,
+} from '../../common/auth/session';
 import {
   ApiTags,
   ApiOperation,
   ApiResponse,
   ApiParam,
   ApiBody,
+  ApiBearerAuth,
 } from '@nestjs/swagger';
 import { NotificationService } from './notification.service';
 import { CreateNotificationDto } from './dto/create-notification.dto';
 import { UpdateNotificationDto } from './dto/update-notification.dto';
 
 @ApiTags('Notificaciones')
+/** Notificaciones: todas las rutas piden sesión y solo tocan las del propio usuario. */
+@ApiBearerAuth()
+@UseGuards(SessionGuard)
 @Controller('notification')
 export class NotificationController {
-  constructor(private readonly notificationService: NotificationService) {}
+  constructor(
+    private readonly notificationService: NotificationService,
+    private readonly prisma: PrismaService,
+  ) {}
+
+  private async assertMine(req: AuthedRequest, id: number) {
+    const n = await this.prisma.notification.findUnique({
+      where: { id },
+      select: { user_id: true },
+    });
+    if (!n) throw new NotFoundException('Notificación no encontrada');
+    assertSelf(req, n.user_id, 'Esta notificación no es tuya');
+  }
 
   @Post('create')
   @ApiOperation({
@@ -33,7 +59,9 @@ export class NotificationController {
   @ApiResponse({ status: 201, description: 'Notificación creada exitosamente' })
   @ApiResponse({ status: 400, description: 'Datos inválidos' })
   create(@Body() createNotificationDto: CreateNotificationDto) {
-    return this.notificationService.create(createNotificationDto);
+    // Desactivada: dejaba mandar notificaciones falsas a cualquiera; el servidor las crea solo
+    void createNotificationDto;
+    throw new NotFoundException('Ruta desactivada');
   }
 
   @Get('get-notifications-by-user/:userId')
@@ -94,18 +122,25 @@ export class NotificationController {
   })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
   async findAllByUserId(
+    @Req() req: AuthedRequest,
     @Param('userId') userId: string,
     @Query('limit') limit?: string,
     @Query('cursor') cursor?: string,
     @Query('unread') unread?: string,
     @Query('types') types?: string,
   ) {
+    assertSelf(req, userId);
     // Paginación por cursor (id de la última notificación recibida); sin parámetros devuelve las 50 más recientes
     return this.notificationService.findAllByUserId(userId, {
       limit: limit ? Number(limit) : undefined,
       cursor: cursor ? Number(cursor) : undefined,
       unreadOnly: unread === 'true' || unread === '1',
-      types: types ? types.split(',').map((t) => t.trim()).filter(Boolean) : undefined,
+      types: types
+        ? types
+            .split(',')
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : undefined,
     });
   }
 
@@ -126,11 +161,13 @@ export class NotificationController {
   })
   @ApiResponse({ status: 404, description: 'Usuario no encontrado' })
   async markAllAsRead(
+    @Req() req: AuthedRequest,
     @Param('userId') userId: string,
     @Body() body?: { types?: string[] },
   ) {
+    assertSelf(req, userId);
     // Opcional: { types: [...] } marca solo esos tipos (una consulta en vez de una por notificación)
-    const types = Array.isArray(body?.types) ? body!.types : undefined;
+    const types = Array.isArray(body?.types) ? body.types : undefined;
     return this.notificationService.markAllAsRead(userId, types);
   }
 
@@ -150,8 +187,12 @@ export class NotificationController {
     description: 'Notificación marcada como leída exitosamente',
   })
   @ApiResponse({ status: 404, description: 'Notificación no encontrada' })
-  async markAsRead(@Param('id') id: string) {
-    return this.notificationService.markAsRead(+id);
+  async markAsRead(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    await this.assertMine(req, id);
+    return this.notificationService.markAsRead(id);
   }
 
   @Get(':id')
@@ -170,8 +211,12 @@ export class NotificationController {
     description: 'Notificación obtenida exitosamente',
   })
   @ApiResponse({ status: 404, description: 'Notificación no encontrada' })
-  async findOne(@Param('id') id: string) {
-    return this.notificationService.findOne(+id);
+  async findOne(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    await this.assertMine(req, id);
+    return this.notificationService.findOne(id);
   }
 
   @Patch(':id')
@@ -193,10 +238,12 @@ export class NotificationController {
   })
   @ApiResponse({ status: 404, description: 'Notificación no encontrada' })
   async update(
-    @Param('id') id: string,
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
     @Body() updateNotificationDto: UpdateNotificationDto,
   ) {
-    return this.notificationService.update(+id, updateNotificationDto);
+    await this.assertMine(req, id);
+    return this.notificationService.update(id, updateNotificationDto);
   }
 
   @Delete(':id')
@@ -215,7 +262,11 @@ export class NotificationController {
     description: 'Notificación eliminada exitosamente',
   })
   @ApiResponse({ status: 404, description: 'Notificación no encontrada' })
-  async remove(@Param('id') id: string) {
-    return this.notificationService.remove(+id);
+  async remove(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    await this.assertMine(req, id);
+    return this.notificationService.remove(id);
   }
 }

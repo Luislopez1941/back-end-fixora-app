@@ -1,7 +1,29 @@
-import { Controller, Post, Body, Get, Param } from '@nestjs/common';
+import {
+  Controller,
+  Post,
+  Body,
+  Get,
+  Param,
+  UseGuards,
+  Req,
+  NotFoundException,
+} from '@nestjs/common';
+import { ApiBearerAuth } from '@nestjs/swagger';
+import {
+  SessionGuard,
+  AuthedRequest,
+  assertSelf,
+} from '../../common/auth/session';
+
+/** Rutas HTTP del socket que ninguna app usa: mandaban mensajes o avisos a nombre de cualquiera. */
+const disabled = (): never => {
+  throw new NotFoundException('Ruta desactivada');
+};
 import { SocketService } from './socket.service';
 import { SocketGateway } from './socket.gateway';
 
+@ApiBearerAuth()
+@UseGuards(SessionGuard)
 @Controller('socket')
 export class SocketController {
   constructor(
@@ -10,125 +32,63 @@ export class SocketController {
   ) {}
 
   @Get('online-users')
-  async getOnlineUsers() {
-    return {
-      users: this.socketService.getAllUsers(),
-      count: this.socketService.getAllUsers().length,
-    };
+  getOnlineUsers() {
+    return disabled();
   }
 
   @Post('send-to-user/:userId')
-  async sendToUser(
-    @Param('userId') userId: string,
-    @Body() data: { event: string; message: any },
-  ) {
-    const result = await this.socketGateway.sendToUser(
-      userId,
-      data.event,
-      data.message,
-    );
-
-    return {
-      success: result,
-      message: result
-        ? 'Message sent successfully'
-        : 'User not found or not connected',
-    };
+  sendToUser() {
+    return disabled();
   }
 
   @Post('send-to-room/:room')
-  async sendToRoom(
-    @Param('room') room: string,
-    @Body() data: { event: string; message: any },
-  ) {
-    await this.socketGateway.sendToRoom(room, data.event, data.message);
-
-    return {
-      success: true,
-      message: 'Message sent to room successfully',
-    };
+  sendToRoom() {
+    return disabled();
   }
 
   @Post('broadcast')
-  async broadcast(@Body() data: { event: string; message: any }) {
-    await this.socketGateway.broadcast(data.event, data.message);
-
-    return {
-      success: true,
-      message: 'Broadcast sent successfully',
-    };
+  broadcast() {
+    return disabled();
   }
 
   // Endpoints específicos para mensajes
   @Get('user-chat-summaries/:userId')
-  async getUserChatSummaries(@Param('userId') userId: string) {
-    const summaries = await this.socketService.getUserChatSummaries(userId);
-    return {
-      success: true,
-      data: summaries,
-    };
+  getUserChatSummaries() {
+    return disabled();
   }
 
   @Post('mark-message-delivered/:messageId')
-  async markMessageDelivered(@Param('messageId') messageId: string) {
-    const result = await this.socketService.markMessageAsDelivered(messageId);
-    return {
-      success: true,
-      data: result,
-    };
+  markMessageDelivered() {
+    return disabled();
   }
 
   @Post('mark-message-read')
-  async markMessageRead(@Body() data: { chatId: string; userId: string }) {
-    const result = await this.socketService.markMessageAsRead(
-      parseInt(data.chatId),
-      parseInt(data.userId),
-    );
-    return {
-      success: true,
-      data: result,
-    };
+  markMessageRead() {
+    return disabled();
   }
 
   @Get('messages-participant/:chatId/:userId')
-  async getMessagesParticipant(
-    @Param('chatId') chatId: string,
-    @Param('userId') userId: string,
-  ) {
-    const result = await this.socketService.getMessagesParticipant(
-      chatId,
-      userId,
-    );
-    return {
-      success: true,
-      data: result,
-    };
+  getMessagesParticipant() {
+    return disabled();
   }
 
   @Post('send-message')
-  async sendMessage(@Body() messageData: any) {
-    const result = await this.socketService.sendNewMessage(messageData);
-
-    // También enviar via Socket.IO
-    await this.socketGateway.broadcast('newMessage', result);
-
-    return {
-      success: true,
-      data: result,
-    };
+  sendMessage() {
+    return disabled();
   }
 
   // Endpoints adicionales
   @Get('user-connected/:userId')
-  async getUserConnected(@Param('userId') userId: string) {
-    return {
-      users: this.socketService.getAllUsers(),
-      count: this.socketService.getAllUsers().length,
-    };
+  getUserConnected() {
+    return disabled();
   }
 
   @Get('get-chats-user/:userId')
-  async getChatsUser(@Param('userId') userId: string) {
+  async getChatsUser(
+    @Req() req: AuthedRequest,
+    @Param('userId') userId: string,
+  ) {
+    assertSelf(req, userId, 'Solo puedes ver tus propios chats');
     const chats = await this.socketService.getUserChatSummaries(userId);
     return {
       success: true,
